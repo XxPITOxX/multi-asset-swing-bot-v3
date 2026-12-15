@@ -53,6 +53,7 @@ def main() -> None:
                 subprocess.run(["sudo", "systemctl", "disable", V2_SERVICE], check=False)
                 subprocess.run(["sudo", "systemctl", "enable", V3_SERVICE], check=False)
                 subprocess.run(["sudo", "systemctl", "start", V3_SERVICE], check=False)
+                subprocess.run(["sudo", "systemctl", "disable", "v3-handover"], check=False)
                 log("HOÀN TẤT: v3 đang chạy. Bộ canh tự thoát.")
                 sys.exit(0)
         time.sleep(POLL_SECONDS)
