@@ -50,7 +50,7 @@ def scan_all_watchlist(
     for sym in client.valid_watchlist:
         try:
             df_ltf = client.fetch_ohlcv_df(sym, cfg.timeframe, limit=ltf_limit)
-            df_htf = client.fetch_ohlcv_df(sym, cfg.htf_timeframe, limit=220)
+            df_htf = client.fetch_ohlcv_df(sym, cfg.htf_timeframe, limit=400)
             px = live_prices.get(sym, 0.0)
             utype = str(((client.markets.get(sym) or {}).get("info") or {}).get("underlyingType") or "")
             plan = evaluate_asset_strategy(sym, df_ltf, df_htf, px, cfg, underlying_type=utype)
@@ -259,7 +259,7 @@ def run_demo_test_order(
 
     ltf_limit = max(220, cfg.vp_lookback_bars + 10)
     df_ltf = client.fetch_ohlcv_df(symbol, cfg.timeframe, limit=ltf_limit)
-    df_htf = client.fetch_ohlcv_df(symbol, cfg.htf_timeframe, limit=220)
+    df_htf = client.fetch_ohlcv_df(symbol, cfg.htf_timeframe, limit=400)
     live_price = client.fetch_live_prices([symbol]).get(symbol, float(df_ltf.iloc[-1]["close"]))
     plan = evaluate_asset_strategy(symbol, df_ltf, df_htf, live_price, cfg)
     atr_val = float(plan.metrics["ltf_atr"])

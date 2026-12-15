@@ -23,8 +23,13 @@ sudo apt-get update -y
 sudo apt-get install -y python3 python3-venv python3-pip git curl
 
 APP_DIR="$HOME/multi-asset-swing-bot-v3"
-echo "[3/5] Chuẩn bị thư mục $APP_DIR..."
-mkdir -p "$APP_DIR"
+if [ ! -d "$APP_DIR/.git" ]; then
+    echo "[3/5] Đang tải mã nguồn v3 từ GitHub..."
+    git clone https://github.com/XxPITOxX/multi-asset-swing-bot-v3.git "$APP_DIR"
+else
+    echo "[3/5] Đang cập nhật mã nguồn v3 mới nhất từ GitHub..."
+    git -C "$APP_DIR" pull origin main
+fi
 cd "$APP_DIR"
 
 echo "[4/5] Đang cài đặt thư viện Python (ccxt, pandas, numpy, python-dotenv)..."
@@ -61,4 +66,5 @@ WantedBy=multi-user.target
 EOF
 
 sudo systemctl daemon-reload
-echo "Đã tạo dịch vụ multi-asset-bot-v3 (chưa tự khởi động để không đụng độ bản v2 nếu đang chạy)."
+echo "Đã tạo dịch vụ multi-asset-bot-v3 (CHƯA tự khởi động để không đụng độ bản v2 đang chạy)."
+echo "Dùng handover_watcher.py để tự chuyển v2 -> v3 khi v2 đã đóng hết lệnh."
