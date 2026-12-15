@@ -25,14 +25,25 @@ class AssetSignalPlan:
     metrics: dict
 
 
+def _timeframe_to_minutes(tf: str) -> float:
+    s = tf.strip().lower()
+    if s.endswith("m"):
+        return float(s[:-1])
+    if s.endswith("h"):
+        return float(s[:-1]) * 60.0
+    if s.endswith("d"):
+        return float(s[:-1]) * 1440.0
+    return 60.0
+
+
 def calculate_sl_tp_levels(
     side: str, entry_price: float, atr_value: float, cfg: MultiBotV3Config
 ) -> tuple[float, float, float, float, float, float]:
     if cfg.use_atr_dynamic_sl_tp and atr_value > 0 and entry_price > 0:
         atr_pct = atr_value / entry_price
-        sl_pct = min(max(2.0 * atr_pct, 0.016), 0.032)
-        tp1_pct = min(max(1.6 * atr_pct, 0.014), 0.025)
-        tp2_pct = min(max(3.4 * atr_pct, 0.030), 0.055)
+        sl_pct = min(max(cfg.sl_atr_mult * atr_pct, cfg.sl_min_pct), cfg.sl_max_pct)
+        tp1_pct = min(max(cfg.tp1_atr_mult * atr_pct, cfg.tp1_min_pct), cfg.tp1_max_pct)
+        tp2_pct = min(max(cfg.tp2_atr_mult * atr_pct, cfg.tp2_min_pct), cfg.tp2_max_pct)
     else:
         sl_pct = cfg.sl_pct
         tp1_pct = cfg.tp1_pct
@@ -270,7 +281,7 @@ def _compute_opportunity_score_v3(
 
     htf_adx = float(h["adx"]) if pd.notna(h["adx"]) else 20.0
     adx_bonus = min(3.0, max(0.0, (htf_adx - 18.0) * 0.2))
-    score += min(6.0, ema_gap_pct * 350.0 + adx_bonus)
+    score += min(6.0, ema_gap_pct * 250.0 + adx_bonus)
 
     # 2. Điểm vào 15m, Thân nến & Mô hình PBD (tối đa 24đ)
     score += 16.0 if not is_crossover else 13.5
@@ -371,15 +382,16 @@ def evaluate_asset_strategy(
     )
     vp_zone = str(vp.get("price_zone") or "UNKNOWN")
 
-    # Chốt 0: Kiểm tra thanh khoản phiên
+    # Chốt 0: Kiểm tra thanh khoản phiên (tự động co giãn ngưỡng tuổi nến theo timeframe 15m/1H/4H)
     recent_3_vol = float(df_ltf.iloc[-4:-1]["volume"].sum())
     now_utc = pd.Timestamp.now(tz="UTC")
     last_closed_dt = df_ltf.iloc[-2]["datetime"]
     candle_age_minutes = (now_utc - last_closed_dt).total_seconds() / 60.0
-    market_paused = (recent_3_vol <= 0) or (candle_age_minutes > 60.0)
+    max_stale_minutes = max(60.0, _timeframe_to_minutes(cfg.timeframe) * 4.0)
+    market_paused = (recent_3_vol <= 0) or (candle_age_minutes > max_stale_minutes)
 
-    # Chốt 1: Xu hướng khung lớn 1H (đồng thuận cấu trúc vĩ mô EMA200 + hướng DI + độ dốc EMA50)
-    h_slope_ref = df_htf.iloc[-5] if len(df_htf) >= 6 else h_prev
+    # Chốt 1: Xu hướng khung lớn HTF (4H EMA200 + hướng DI + độ dốc EMA50)
+    h_slope_ref = df_htf.iloc[-4] if len(df_htf) >= 5 else h_prev
     htf_bull = (h["close"] > h["ema50"]) and (h["ema20"] >= h["ema50"] * 0.998)
     htf_bear = (h["close"] < h["ema50"]) and (h["ema20"] <= h["ema50"] * 1.002)
     if cfg.require_htf_macro_alignment:
@@ -422,9 +434,9 @@ def evaluate_asset_strategy(
         if atr_spike_ratio > cfg.cb_max_atr_spike_ratio:
             cb_reasons.append(f"ATR vọt {atr_spike_ratio:.2f}x")
         if max_recent_candle_range > cfg.cb_max_candle_range_pct:
-            cb_reasons.append(f"Nến 15m giật {max_recent_candle_range*100:.2f}%")
+            cb_reasons.append(f"Nến {cfg.timeframe} giật {max_recent_candle_range*100:.2f}%")
         if window_1h_swing_pct > cfg.cb_max_1h_swing_pct:
-            cb_reasons.append(f"Biên độ 1h {window_1h_swing_pct*100:.2f}%")
+            cb_reasons.append(f"Biên độ 4 nến {window_1h_swing_pct*100:.2f}%")
         if atr_pct > cfg.cb_max_atr_pct:
             cb_reasons.append(f"ATR/Giá {atr_pct*100:.2f}%")
 
@@ -524,7 +536,7 @@ def evaluate_asset_strategy(
             asset_group=asset_group,
             action="HOLD",
             score=readiness,
-            reason=f"[LỌC REGIME: SIDEWAYS] Đứng ngoài tránh nhiễu (1H ADX={htf_adx_val}, CHOP={htf_chop_val})",
+            reason=f"[LỌC REGIME: SIDEWAYS] Đứng ngoài tránh nhiễu ({cfg.htf_timeframe.upper()} ADX={htf_adx_val}, CHOP={htf_chop_val})",
             htf_bias=htf_bias,
             market_regime=market_regime,
             vol_scale_factor=vol_scale_factor,
@@ -603,7 +615,7 @@ def evaluate_asset_strategy(
                 action="LONG",
                 score=score,
                 reason=(
-                    f"1H BULL ({market_regime}) + 15m {setup_name} | VP={vp_zone} "
+                    f"{cfg.htf_timeframe.upper()} BULL ({market_regime}) + {cfg.timeframe} {setup_name} | VP={vp_zone} "
                     f"(POC={metrics['vp_poc']}) | VolScale={vol_scale_factor*100:.0f}%"
                 ),
                 htf_bias=htf_bias,
@@ -700,7 +712,7 @@ def evaluate_asset_strategy(
                 action="SHORT",
                 score=score,
                 reason=(
-                    f"1H BEAR ({market_regime}) + 15m {setup_name} | VP={vp_zone} "
+                    f"{cfg.htf_timeframe.upper()} BEAR ({market_regime}) + {cfg.timeframe} {setup_name} | VP={vp_zone} "
                     f"(POC={metrics['vp_poc']}) | VolScale={vol_scale_factor*100:.0f}%"
                 ),
                 htf_bias=htf_bias,
@@ -742,7 +754,7 @@ def evaluate_asset_strategy(
         asset_group=asset_group,
         action="HOLD",
         score=readiness,
-        reason=f"Chờ setup ({market_regime} | 1H={htf_bias}, ADX={htf_adx_val}, VP={vp_zone})",
+        reason=f"Chờ setup ({market_regime} | {cfg.htf_timeframe.upper()}={htf_bias}, ADX={htf_adx_val}, VP={vp_zone})",
         htf_bias=htf_bias,
         market_regime=market_regime,
         vol_scale_factor=vol_scale_factor,

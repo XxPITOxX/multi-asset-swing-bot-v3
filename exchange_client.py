@@ -604,7 +604,7 @@ class MultiAssetFuturesClientV3:
             and sym_state.get("tp1_qty", 0) > 0
             and current_qty <= (sym_state["initial_qty"] - sym_state["tp1_qty"] * 0.85)
         ):
-            fee_buf = 0.0012
+            fee_buf = 0.0015
             be_price = (
                 entry_price * (1.0 + fee_buf)
                 if pos_side == "LONG"

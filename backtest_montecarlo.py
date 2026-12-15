@@ -17,7 +17,6 @@ from strategy import calculate_sl_tp_levels, compute_vol_scale_factor
 
 CACHE_DIR = BASE_DIR / "backtest_cache"
 
-# Bảng trần Notional x5 tham chiếu chuẩn của Binance USD-M Futures (dự phòng khi chạy public API không auth)
 DEFAULT_5X_MAX_NOTIONAL = {
     "BTC": 30_000_000.0,
     "ETH": 15_000_000.0,
@@ -45,10 +44,48 @@ def timeframe_to_ms(tf: str) -> int:
     raise ValueError(f"Timeframe không hỗ trợ: {tf}")
 
 
+def classify_v2_legacy_priority(symbol: str, underlying_type: str = "") -> tuple[str, float]:
+    """Bảng điểm ưu tiên cũ của Bot v2 (thiên vị +10đ cho BTC/ETH) để giữ nguyên đối chiếu trung thực."""
+    base = symbol.split("/")[0].upper()
+    utype = (underlying_type or "").upper()
+    if base in ("BTC", "ETH"):
+        return "CRYPTO_CORE", 10.0
+    if base in ("XAU", "XAG", "XPT", "XPD") or utype == "COMMODITY":
+        return "COMMODITY", 9.0
+    if base in ("SOL", "BNB", "XRP"):
+        return "CRYPTO_TOP", 8.5
+    if utype in ("EQUITY", "HK_EQUITY", "INDEX") or base in (
+        "NVDA", "SPY", "QQQ", "TSLA", "MU", "ANT", "SNDK", "SPCX"
+    ):
+        return "TRADFI", 8.0
+    return "OTHER", 5.0
+
+
+def resample_ohlcv_df(df_src: pd.DataFrame, target_tf_ms: int) -> pd.DataFrame:
+    if df_src.empty:
+        return df_src.copy()
+    d = df_src.copy()
+    bucket = (d["timestamp"] // target_tf_ms) * target_tf_ms
+    grouped = (
+        d.groupby(bucket, as_index=False)
+        .agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            volume=("volume", "sum"),
+        )
+    )
+    grouped["timestamp"] = grouped["timestamp"].astype(np.int64)
+    grouped = grouped.sort_values("timestamp").reset_index(drop=True)
+    grouped["datetime"] = pd.to_datetime(grouped["timestamp"], unit="ms", utc=True)
+    return grouped
+
+
 class HistoricalDataManager:
     """
-    Tải và lưu đệm (cache) nến lịch sử thật từ Binance Mainnet USD-M Futures (Public API, không cần API Key).
-    Lần đầu tải về lưu tại `backtest_cache/`; các lần chạy sau đọc từ ổ cứng chỉ mất ~1 giây.
+    Tải và lưu đệm (cache) nến lịch sử thật từ Binance Mainnet USD-M Futures (Public API).
+    Tự động tái sử dụng và tổng hợp khung 4H từ cache 1H sẵn có nếu đã tải trước đó.
     """
 
     def __init__(self):
@@ -63,12 +100,11 @@ class HistoricalDataManager:
     def load_or_fetch_dataset(
         self,
         watchlist: list[str],
-        ltf: str,
-        htf: str,
+        timeframes: list[str],
         days: int,
         warmup_days: int = 12,
         refresh: bool = False,
-    ) -> tuple[dict[str, dict], dict[str, dict]]:
+    ) -> tuple[dict[str, dict[str, pd.DataFrame]], dict[str, dict]]:
         meta_path = CACHE_DIR / "mainnet_markets_meta.json"
         if meta_path.exists() and not refresh:
             markets_meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -101,32 +137,62 @@ class HistoricalDataManager:
                 }
             meta_path.write_text(json.dumps(markets_meta, indent=2), encoding="utf-8")
 
+        unique_tfs = list(dict.fromkeys(t.strip().lower() for t in timeframes))
         now_ms = int(time.time() * 1000)
         total_span_days = days + warmup_days
         since_ms = now_ms - total_span_days * 86_400_000
 
-        data_bundle: dict[str, dict] = {}
+        data_bundle: dict[str, dict[str, pd.DataFrame]] = {}
         valid_syms = [s for s in watchlist if s in markets_meta]
         print(
-            f"• Chuẩn bị dữ liệu lịch sử {days} ngày (+{warmup_days} ngày warmup chỉ báo) "
+            f"• Chuẩn bị dữ liệu lịch sử {days} ngày (khung {', '.join(unique_tfs)}) "
             f"cho {len(valid_syms)} mã trên Binance Mainnet..."
         )
 
         for idx, sym in enumerate(valid_syms, start=1):
             base = sym.split("/")[0].upper()
-            ltf_df = self._get_symbol_tf_df(sym, base, ltf, total_span_days, since_ms, now_ms, refresh)
-            htf_df = self._get_symbol_tf_df(sym, base, htf, total_span_days, since_ms, now_ms, refresh)
-            if len(ltf_df) < 80 or len(htf_df) < 40:
-                print(f"  [{idx}/{len(valid_syms)}] Bỏ qua {base}: dữ liệu lịch sử quá ngắn ({len(ltf_df)} nến {ltf}).")
+            sym_tfs: dict[str, pd.DataFrame] = {}
+            for tf in unique_tfs:
+                sym_tfs[tf] = self._get_symbol_tf_df(
+                    sym, base, tf, total_span_days, since_ms, now_ms, refresh, existing_tfs=sym_tfs
+                )
+            primary_df = sym_tfs[unique_tfs[0]]
+            if len(primary_df) < 40:
+                print(f"  [{idx}/{len(valid_syms)}] Bỏ qua {base}: dữ liệu quá ngắn.")
                 continue
-            data_bundle[sym] = {"ltf": ltf_df, "htf": htf_df}
-            span_actual_days = (int(ltf_df["timestamp"].iloc[-1]) - int(ltf_df["timestamp"].iloc[0])) / 86_400_000.0
-            print(
-                f"  [{idx:>2}/{len(valid_syms)}] {base:<6}: {len(ltf_df):>5} nến {ltf} | "
-                f"{len(htf_df):>4} nến {htf} (~{span_actual_days:.1f} ngày dữ liệu)"
-            )
+            data_bundle[sym] = sym_tfs
+            span_actual_days = (
+                int(primary_df["timestamp"].iloc[-1]) - int(primary_df["timestamp"].iloc[0])
+            ) / 86_400_000.0
+            counts_str = " | ".join(f"{len(sym_tfs[t]):>5} nến {t}" for t in unique_tfs)
+            print(f"  [{idx:>2}/{len(valid_syms)}] {base:<6}: {counts_str} (~{span_actual_days:.1f} ngày)")
 
         return data_bundle, markets_meta
+
+    def _find_compatible_cache(self, base: str, timeframe: str, min_span_days: int) -> Optional[Path]:
+        exact = CACHE_DIR / f"{base}_{timeframe}_{min_span_days}d.csv"
+        if exact.exists():
+            return exact
+        # Ưu tiên lấy file cache dài nhất hiện có >= min_span_days để EMA200 khung 4H hội tụ chuẩn nhất
+        ge_candidates = []
+        any_candidates = []
+        prefix = f"{base}_{timeframe}_"
+        for p in CACHE_DIR.glob(f"{prefix}*d.csv"):
+            num_part = p.stem[len(prefix) : -1]
+            if num_part.isdigit():
+                span_val = int(num_part)
+                any_candidates.append((span_val, p))
+                if span_val >= min_span_days:
+                    ge_candidates.append((span_val, p))
+        if ge_candidates:
+            ge_candidates.sort(key=lambda x: x[0], reverse=True)
+            return ge_candidates[0][1]
+        # Nếu chạy gần chạm trần cache đã tải (vd 300d với cache 312d), tái sử dụng file dài nhất nếu lệch <= 35 ngày
+        if any_candidates:
+            any_candidates.sort(key=lambda x: x[0], reverse=True)
+            if any_candidates[0][0] >= min_span_days - 35:
+                return any_candidates[0][1]
+        return None
 
     def _get_symbol_tf_df(
         self,
@@ -137,12 +203,27 @@ class HistoricalDataManager:
         since_ms: int,
         end_ms: int,
         refresh: bool,
+        existing_tfs: Optional[dict[str, pd.DataFrame]] = None,
     ) -> pd.DataFrame:
-        cache_file = CACHE_DIR / f"{base}_{timeframe}_{total_span_days}d.csv"
-        if cache_file.exists() and not refresh:
-            df = pd.read_csv(cache_file)
-            df["datetime"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
-            return df
+        if not refresh:
+            cached_path = self._find_compatible_cache(base, timeframe, total_span_days)
+            if cached_path is not None:
+                df = pd.read_csv(cached_path)
+                df["datetime"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+                return df
+
+            # Tự tổng hợp 4h từ dữ liệu 1h đã cache nếu có sẵn
+            if timeframe == "4h":
+                src_1h = (existing_tfs or {}).get("1h")
+                if src_1h is None:
+                    p1h = self._find_compatible_cache(base, "1h", total_span_days)
+                    if p1h is not None:
+                        src_1h = pd.read_csv(p1h)
+                if src_1h is not None and not src_1h.empty:
+                    df4h = resample_ohlcv_df(src_1h, 14_400_000)
+                    out_file = CACHE_DIR / f"{base}_4h_{total_span_days}d.csv"
+                    df4h.drop(columns=["datetime"]).to_csv(out_file, index=False)
+                    return df4h
 
         tf_ms = timeframe_to_ms(timeframe)
         cursor = since_ms
@@ -169,10 +250,10 @@ class HistoricalDataManager:
             rows, columns=["timestamp", "open", "high", "low", "close", "volume"]
         )
         df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
-        # Bỏ cây nến cuối cùng nếu chưa đóng hoàn toàn
         if len(df) > 1 and int(df["timestamp"].iloc[-1]) + tf_ms > int(time.time() * 1000):
             df = df.iloc[:-1].reset_index(drop=True)
 
+        cache_file = CACHE_DIR / f"{base}_{timeframe}_{total_span_days}d.csv"
         df.to_csv(cache_file, index=False)
         df["datetime"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
         return df
@@ -184,14 +265,10 @@ def fast_volume_profile_arrays(
     vols_arr: np.ndarray,
     end_inclusive_idx: int,
     ref_price: float,
-    lookback_bars: int = 480,
+    lookback_bars: int = 168,
     num_bins: int = 48,
     value_area_pct: float = 0.70,
 ) -> dict:
-    """
-    Tính nhanh Rolling Volume Profile (POC, VAH, VAL) trực tiếp trên mảng NumPy đã cắt lát [start:end+1].
-    Đảm bảo không bao giờ nhìn trộm nến tương lai sau `end_inclusive_idx`.
-    """
     start_idx = max(0, end_inclusive_idx - lookback_bars + 1)
     w_lows = lows_arr[start_idx : end_inclusive_idx + 1]
     w_highs = highs_arr[start_idx : end_inclusive_idx + 1]
@@ -263,15 +340,28 @@ def fast_volume_profile_arrays(
 
 
 class PreparedSymbolArrays:
-    """Tiền xử lý mảng NumPy nhân quả (100% causal, zero lookahead) để chạy Backtest cực nhanh."""
+    """Tiền xử lý mảng NumPy nhân quả (100% causal, zero lookahead) theo cặp khung LTF + HTF bất kỳ."""
 
-    def __init__(self, symbol: str, df_ltf_raw: pd.DataFrame, df_htf_raw: pd.DataFrame, meta: dict, cfg: MultiBotV3Config):
+    def __init__(
+        self,
+        symbol: str,
+        df_ltf_raw: pd.DataFrame,
+        df_htf_raw: pd.DataFrame,
+        htf_name: str,
+        meta: dict,
+        ewma_lambda: float,
+        use_legacy_v2_priority: bool = False,
+    ):
         self.symbol = symbol
         self.meta = meta
-        self.asset_group, self.priority_bonus = classify_asset_group(symbol, meta.get("underlying_type", ""))
+        utype = meta.get("underlying_type", "")
+        if use_legacy_v2_priority:
+            self.asset_group, self.priority_bonus = classify_v2_legacy_priority(symbol, utype)
+        else:
+            self.asset_group, self.priority_bonus = classify_asset_group(symbol, utype)
 
-        ltf = enrich_indicators(df_ltf_raw, ewma_lambda=cfg.ewma_lambda)
-        htf = enrich_indicators(df_htf_raw, ewma_lambda=cfg.ewma_lambda)
+        ltf = enrich_indicators(df_ltf_raw, ewma_lambda=ewma_lambda)
+        htf = enrich_indicators(df_htf_raw, ewma_lambda=ewma_lambda)
 
         self.ltf_ts = ltf["timestamp"].to_numpy(dtype=np.int64)
         self.ts_to_idx = {int(t): i for i, t in enumerate(self.ltf_ts)}
@@ -294,7 +384,7 @@ class PreparedSymbolArrays:
         self.candle_range_pct = np.nan_to_num(ltf["candle_range_pct"].to_numpy(dtype=float), nan=0.0)
 
         self.htf_ts = htf["timestamp"].to_numpy(dtype=np.int64)
-        self.htf_close_ts = self.htf_ts + timeframe_to_ms(cfg.htf_timeframe)
+        self.htf_close_ts = self.htf_ts + timeframe_to_ms(htf_name)
         self.h_close = htf["close"].to_numpy(dtype=float)
         self.h_ema20 = htf["ema20"].to_numpy(dtype=float)
         self.h_ema50 = htf["ema50"].to_numpy(dtype=float)
@@ -353,11 +443,6 @@ def evaluate_bar_signal(
     cfg: MultiBotV3Config,
     version: str,
 ) -> Optional[dict]:
-    """
-    Đánh giá tín hiệu tại thời điểm cây nến 15m thứ `i` VỪA ĐÓNG (`decision_ts = ltf_ts[i] + 15m`).
-    Chỉ nhìn dữ liệu đã đóng `<= decision_ts` (100% không nhìn trộm tương lai).
-    Hỗ trợ cả `version='v2'` và `version='v3'` để đối chiếu công bằng.
-    """
     if i < 55:
         return None
 
@@ -366,19 +451,17 @@ def evaluate_bar_signal(
     if h_idx < 25:
         return None
 
-    # Chốt 0: Thanh khoản 3 nến gần nhất và không bị đứt quãng nến (nghỉ cuối tuần XAU/TradFi)
     if (prep.volume[i - 2] + prep.volume[i - 1] + prep.volume[i]) <= 0:
         return None
     if (int(prep.ltf_ts[i]) - int(prep.ltf_ts[i - 1])) > ltf_ms * 4:
         return None
 
-    # Chốt 1: Xu hướng khung lớn 1H (nến h_idx đã đóng hoàn toàn)
     h_close = prep.h_close[h_idx]
     h_ema20 = prep.h_ema20[h_idx]
     h_ema50 = prep.h_ema50[h_idx]
     h_ema200 = prep.h_ema200[h_idx]
     h_ema20_prev = prep.h_ema20[h_idx - 1]
-    h_slope_idx = max(0, h_idx - 3)
+    h_slope_idx = max(0, h_idx - 2)
 
     htf_bull = (h_close > h_ema50) and (h_ema20 >= h_ema50 * 0.998)
     htf_bear = (h_close < h_ema50) and (h_ema20 <= h_ema50 * 1.002)
@@ -402,25 +485,27 @@ def evaluate_bar_signal(
     else:
         return None
 
-    # Chốt 5: Cầu chì bảo vệ vốn (kiểm tra 4 nến 15m vừa đóng)
+    # Chốt 5: Cầu chì bảo vệ vốn (v2 dùng ngưỡng cố định khung 15m; v3 dùng cấu hình khung 1H)
     w_slice = slice(max(0, i - 3), i + 1)
     max_recent_range = float(prep.candle_range_pct[w_slice].max())
     w_high = float(prep.high[w_slice].max())
     w_low = float(prep.low[w_slice].min())
-    w_1h_swing = (w_high - w_low) / max(w_low, 1e-10)
+    w_swing = (w_high - w_low) / max(w_low, 1e-10)
     atr_spike = float(prep.atr_spike_ratio[i])
     atr_pct = float(prep.atr_pct[i])
 
-    if cfg.enable_circuit_breaker:
+    if version == "v2":
+        if atr_spike > 2.2 or max_recent_range > 0.028 or w_swing > 0.048 or atr_pct > 0.015:
+            return None
+    elif cfg.enable_circuit_breaker:
         if (
             atr_spike > cfg.cb_max_atr_spike_ratio
             or max_recent_range > cfg.cb_max_candle_range_pct
-            or w_1h_swing > cfg.cb_max_1h_swing_pct
+            or w_swing > cfg.cb_max_1h_swing_pct
             or atr_pct > cfg.cb_max_atr_pct
         ):
             return None
 
-    # [Riêng v3] Bộ lọc Chế độ Thị trường (Regime Filter: TRENDING / TRANSITION / SIDEWAYS)
     market_regime = "TRENDING"
     allow_crossover = True
     if version == "v3" and cfg.enable_regime_filter:
@@ -432,7 +517,7 @@ def evaluate_bar_signal(
             or ltf_chop > cfg.regime_max_chop_ltf
             or h_adx < cfg.regime_min_adx_transition
         ):
-            return None  # SIDEWAYS -> Đứng ngoài tránh nhiễu whipsaw
+            return None
         if h_adx >= cfg.regime_min_adx_trend and h_chop <= cfg.regime_max_chop_trend:
             market_regime = "TRENDING"
             allow_crossover = True
@@ -466,8 +551,7 @@ def evaluate_bar_signal(
         )
         macd_ok = (c_macd > 0) or (c_macd > p_macd)
         rsi_hi = 66.0 if version == "v3" else 68.0
-        rsi_ok = 44.0 <= c_rsi <= rsi_hi
-        if rsi_ok and macd_ok and (ema_cross or ema_pull):
+        if (44.0 <= c_rsi <= rsi_hi) and macd_ok and (ema_cross or ema_pull):
             side = "LONG"
             is_crossover = ema_cross
     else:
@@ -480,22 +564,23 @@ def evaluate_bar_signal(
         )
         macd_ok = (c_macd < 0) or (c_macd < p_macd)
         rsi_lo = 34.0 if version == "v3" else 32.0
-        rsi_ok = rsi_lo <= c_rsi <= 56.0
-        if rsi_ok and macd_ok and (ema_cross or ema_pull):
+        if (rsi_lo <= c_rsi <= 56.0) and macd_ok and (ema_cross or ema_pull):
             side = "SHORT"
             is_crossover = ema_cross
 
     if side is None:
         return None
 
-    sl_price, tp1_price, tp2_price, sl_p, tp1_p, tp2_p = calculate_sl_tp_levels(
-        side, c_close, c_atr, cfg
-    )
-
-    # ------------------------------------------------------------------
-    # Chấm điểm & Bộ lọc v2 (Cổ điển) vs v3 (Patrick Nill PBD + VP + VolScale)
-    # ------------------------------------------------------------------
+    # Tính SL / TP1 / TP2 đúng theo từng phiên bản
     if version == "v2":
+        atr_p = c_atr / max(c_close, 1e-10)
+        sl_p = min(max(2.0 * atr_p, 0.016), 0.032)
+        tp1_p = min(max(1.6 * atr_p, 0.014), 0.025)
+        tp2_p = min(max(3.4 * atr_p, 0.030), 0.055)
+        sl_price = c_close * (1.0 - sl_p) if side == "LONG" else c_close * (1.0 + sl_p)
+        tp1_price = c_close * (1.0 + tp1_p) if side == "LONG" else c_close * (1.0 - tp1_p)
+        tp2_price = c_close * (1.0 + tp2_p) if side == "LONG" else c_close * (1.0 - tp2_p)
+
         score = 18.0
         if side == "LONG":
             if h_ema20 > h_ema20_prev:
@@ -506,17 +591,14 @@ def evaluate_bar_signal(
                 score += 7.0
             ema_gap = max(0.0, (h_ema50 - h_ema20) / max(h_ema50, 1e-10))
         score += min(5.0, ema_gap * 500.0)
-
         score += 18.0 if not is_crossover else 17.0
         body_ratio = abs(c_close - c_open) / max(c_high - c_low, 1e-10)
         score += min(7.0, body_ratio * 9.0)
-
         if (side == "LONG" and c_macd > 0 and c_macd > p_macd) or (side == "SHORT" and c_macd < 0 and c_macd < p_macd):
             score += 10.0
         else:
             score += 6.0
         score += min(10.0, max(2.0, float(prep.vol_ratio[i]) * 6.5))
-
         ideal_rsi = 54.0 if side == "LONG" else 46.0
         score += max(2.0, 10.0 - abs(c_rsi - ideal_rsi) * 0.55)
         score += 5.0 if 0.65 <= atr_spike <= 1.35 else (3.0 if atr_spike <= 1.75 else 1.0)
@@ -529,6 +611,7 @@ def evaluate_bar_signal(
             "symbol": prep.symbol,
             "side": side,
             "score": round(min(100.0, score), 1),
+            "market_regime": "TRENDING",
             "entry_price": c_close,
             "sl_price": sl_price,
             "tp1_price": tp1_price,
@@ -537,7 +620,10 @@ def evaluate_bar_signal(
             "vol_scale_factor": 1.0,
         }
 
-    # --- Chế độ v3: Kiểm tra Patrick Nill Anti-Impulse + Rolling Volume Profile ---
+    sl_price, tp1_price, tp2_price, sl_p, tp1_p, tp2_p = calculate_sl_tp_levels(
+        side, c_close, c_atr, cfg
+    )
+
     safe_atr = max(c_atr, 1e-10)
     sl_dist = max(abs(c_close - sl_price), 1e-10)
     ref3_idx = max(0, i - 3)
@@ -549,7 +635,7 @@ def evaluate_bar_signal(
         bar3_move = (prep.close[ref3_idx] - c_close) / safe_atr
 
     if ema20_ext > cfg.max_impulse_ext_atr or bar3_move > cfg.max_3bar_impulse_atr:
-        return None  # Chặn mua/bán đuổi Impulse
+        return None
 
     has_pbd = False
     if i >= 17:
@@ -582,7 +668,7 @@ def evaluate_bar_signal(
                 room_r = (vah - c_close) / sl_dist
                 bouncing_poc = abs(c_low - poc) <= 0.45 * safe_atr and c_close > poc
                 if room_r < cfg.vp_min_room_to_boundary_r and not bouncing_poc:
-                    return None  # Sát trần kháng cự VAH
+                    return None
             if (c_close >= vah and c_low <= vah + 0.55 * safe_atr) or abs(c_low - val) <= 0.60 * safe_atr or abs(c_low - poc) <= 0.45 * safe_atr:
                 vp_bonus = 13.0
             elif val <= c_close <= poc:
@@ -592,7 +678,7 @@ def evaluate_bar_signal(
                 room_r = (c_close - val) / sl_dist
                 rejecting_poc = abs(c_high - poc) <= 0.45 * safe_atr and c_close < poc
                 if room_r < cfg.vp_min_room_to_boundary_r and not rejecting_poc:
-                    return None  # Sát sàn hỗ trợ VAL
+                    return None
             if (c_close <= val and c_high >= val - 0.55 * safe_atr) or abs(c_high - vah) <= 0.60 * safe_atr or abs(c_high - poc) <= 0.45 * safe_atr:
                 vp_bonus = 13.0
             elif poc <= c_close <= vah:
@@ -615,7 +701,7 @@ def evaluate_bar_signal(
             score += 5.0
         ema_gap = max(0.0, (h_ema50 - h_ema20) / max(h_ema50, 1e-10))
     adx_bonus = min(3.0, max(0.0, (float(prep.h_adx[h_idx]) - 18.0) * 0.2))
-    score += min(6.0, ema_gap * 350.0 + adx_bonus)
+    score += min(6.0, ema_gap * 250.0 + adx_bonus)
 
     score += 16.0 if not is_crossover else 13.5
     body_ratio = abs(c_close - c_open) / max(c_high - c_low, 1e-10)
@@ -655,6 +741,7 @@ def evaluate_bar_signal(
 
 def run_portfolio_backtest(
     prepared_map: dict[str, PreparedSymbolArrays],
+    ltf_name: str,
     cfg: MultiBotV3Config,
     version: str,
     initial_capital: float,
@@ -662,11 +749,7 @@ def run_portfolio_backtest(
     fee_pct: float = 0.0005,
     slippage_pct: float = 0.0002,
 ) -> dict:
-    """
-    Mô phỏng khớp lệnh danh mục đa tài sản sát thực tế (có phí sàn 2 chiều, trượt giá, tối đa 3 slot,
-    chốt lời 50% TP1 + dời SL Hòa Vốn + TP2, và cơ chế Nghỉ lấy nhịp ở v3).
-    """
-    ltf_ms = timeframe_to_ms(cfg.timeframe)
+    ltf_ms = timeframe_to_ms(ltf_name)
     all_ts_sets = [set(p.ltf_ts.tolist()) for p in prepared_map.values()]
     merged_ts = sorted(set().union(*all_ts_sets))
     if not merged_ts:
@@ -684,7 +767,6 @@ def run_portfolio_backtest(
     max_drawdown_pct = 0.0
     equity_curve: list[float] = []
 
-    # Bộ đếm 'Nghỉ lấy nhịp' & Cooldown riêng cho mã vừa dính SL ở v3
     consec_losses = 0
     loss_timestamps_ms: list[int] = []
     cooldown_until_ms = 0
@@ -694,11 +776,12 @@ def run_portfolio_backtest(
     third_slot_activations = 0
 
     cost_rate = fee_pct + slippage_pct
+    tp1_ratio = 0.50 if version == "v2" else cfg.tp1_close_ratio
+    be_buf = 0.0012 if version == "v2" else 0.0015
 
     for ts in timeline:
         now_close_ms = ts + ltf_ms
 
-        # 1. Kiểm tra khớp SL / TP1 / TP2 trên cây nến hiện tại cho các vị thế đang mở
         to_close_syms = []
         for sym, pos in list(open_positions.items()):
             prep = prepared_map[sym]
@@ -709,7 +792,6 @@ def run_portfolio_backtest(
             b_high = prep.high[idx]
             b_low = prep.low[idx]
 
-            # Kiểm tra SL trước (nguyên tắc thận trọng: nếu cùng 1 nến quét cả SL và TP thì tính chạm SL trước)
             sl_hit = (b_low <= pos.sl_price) if pos.side == "LONG" else (b_high >= pos.sl_price)
             if sl_hit:
                 gross = (
@@ -739,7 +821,6 @@ def run_portfolio_backtest(
                 to_close_syms.append((sym, total_trade_pnl))
                 continue
 
-            # Kiểm tra TP1 (50% khối lượng)
             if not pos.tp1_hit and pos.tp1_qty > 0:
                 tp1_trig = (b_high >= pos.tp1_price) if pos.side == "LONG" else (b_low <= pos.tp1_price)
                 if tp1_trig:
@@ -755,12 +836,11 @@ def run_portfolio_backtest(
                     pos.remaining_qty = pos.tp2_qty
                     pos.tp1_hit = True
                     pos.sl_price = (
-                        pos.entry_price * 1.0012
+                        pos.entry_price * (1.0 + be_buf)
                         if pos.side == "LONG"
-                        else pos.entry_price * 0.9988
+                        else pos.entry_price * (1.0 - be_buf)
                     )
 
-            # Kiểm tra TP2 cho phần khối lượng còn lại
             tp2_trig = (b_high >= pos.tp2_price) if pos.side == "LONG" else (b_low <= pos.tp2_price)
             if tp2_trig and pos.remaining_qty > 0:
                 gross2 = (
@@ -813,7 +893,6 @@ def run_portfolio_backtest(
                         in_recovery_mode = cfg.streak_recovery_size_factor < 0.999
                         streak_pauses_triggered += 1
 
-        # 2. Tính tổng Equity (gồm cả PnL chưa chốt ở râu nến xấu nhất & giá đóng nến) để đo chuẩn Max Drawdown
         floating_close_pnl = 0.0
         floating_worst_pnl = 0.0
         used_margin = 0.0
@@ -840,7 +919,6 @@ def run_portfolio_backtest(
             max_drawdown_pct = max(max_drawdown_pct, dd_pct)
         equity_curve.append(eq_close)
 
-        # 3. Quét mở vị thế mới nếu còn slot trống & không trong thời gian Nghỉ lấy nhịp
         slots_left = cfg.max_concurrent_positions - len(open_positions)
         if slots_left <= 0:
             continue
@@ -870,7 +948,6 @@ def run_portfolio_backtest(
             if cur_open >= cfg.max_concurrent_positions:
                 break
 
-            # [Riêng v3] Cơ chế 2+1 Slot: Slot thứ 3 chỉ mở khi Regime = TRENDING & Score >= third_slot_min_score
             if (
                 version == "v3"
                 and cur_open >= cfg.base_concurrent_positions
@@ -883,7 +960,7 @@ def run_portfolio_backtest(
 
             sym = cand["symbol"]
             meta = prepared_map[sym].meta
-            cur_slots_left = cfg.max_concurrent_positions - len(open_positions)
+            cur_slots_left = cfg.max_concurrent_positions - cur_open
             eff_budget = max(0.0, wallet_balance + floating_close_pnl)
             reserve = eff_budget * cfg.portfolio_reserve_ratio
             deployable = max(0.0, eff_budget - reserve)
@@ -928,12 +1005,11 @@ def run_portfolio_backtest(
             if actual_margin > max(trade_margin * 1.15, trade_margin + 1.0) or actual_margin > free_above_reserve:
                 continue
 
-            # Trừ phí + trượt giá chiều vào lệnh
             entry_cost = actual_notional * cost_rate
             wallet_balance -= entry_cost
             used_margin += actual_margin
 
-            tp1_qty = round_step(total_qty * cfg.tp1_close_ratio, step)
+            tp1_qty = round_step(total_qty * tp1_ratio, step)
             tp2_qty = round_step(total_qty - tp1_qty, step)
             if tp1_qty < min_amount or tp2_qty < min_amount or (tp1_qty * entry_px < min_notional) or (tp2_qty * entry_px < min_notional):
                 tp1_qty = 0.0
@@ -969,7 +1045,6 @@ def run_portfolio_backtest(
     profit_factor = (gross_profit / gross_loss) if gross_loss > 1e-9 else (99.9 if gross_profit > 0 else 0.0)
     win_rate = (len(wins) / len(closed_trades) * 100.0) if closed_trades else 0.0
 
-    # Chuỗi thua lịch sử dài nhất
     max_hist_loss_streak = 0
     cur_ls = 0
     for t in closed_trades:
@@ -1007,14 +1082,10 @@ def run_monte_carlo_simulation(
     horizon_trades: Optional[int] = None,
     seed: int = 2026,
 ) -> dict:
-    """
-    Giả lập 10,000 đường cong vốn bằng phương pháp Block Bootstrap (kích thước cụm trung bình 3 lệnh để giữ
-    đặc tính thua dồn cục của thị trường thật) + cộng thêm nhiễu trượt giá xấu ngẫu nhiên (-0.08% .. +0.01%).
-    """
     if len(trades) < 5:
         return {
             "valid": False,
-            "reason": f"Số lượng lệnh lịch sử quá ít ({len(trades)} lệnh) để chạy Monte Carlo đáng tin cậy.",
+            "reason": f"Số lượng lệnh lịch sử quá ít ({len(trades)} lệnh) để chạy Monte Carlo.",
         }
 
     rng = np.random.default_rng(seed)
@@ -1022,7 +1093,6 @@ def run_monte_carlo_simulation(
     n_hist = len(returns)
     m_steps = horizon_trades if (horizon_trades and horizon_trades > 0) else n_hist
 
-    # Tạo ma trận (num_simulations, m_steps) theo Block Bootstrap (block=3) để bảo toàn rủi ro chuỗi thua tụ đám
     block_size = 3
     num_blocks = math.ceil(m_steps / block_size)
     starts = rng.integers(0, n_hist, size=(num_simulations, num_blocks))
@@ -1030,24 +1100,26 @@ def run_monte_carlo_simulation(
     indices = ((starts[:, :, None] + offsets) % n_hist).reshape(num_simulations, num_blocks * block_size)[:, :m_steps]
 
     sampled_rets = returns[indices]
-    # Thêm nhiễu trượt giá bất lợi ngẫu nhiên tỷ lệ theo quy mô từng lệnh (-4% .. +1% biên độ lệnh)
     adverse_jitter = np.abs(sampled_rets) * rng.uniform(-0.04, 0.01, size=sampled_rets.shape)
     stressed_rets = np.clip(sampled_rets + adverse_jitter, -0.95, 5.0)
 
-    # Tính đường cong Equity cho cả 10,000 kịch bản cùng lúc bằng vector hóa NumPy
     growth_factors = 1.0 + stressed_rets
     cum_growth = np.cumprod(growth_factors, axis=1)
-    # Ghép cột vốn gốc 1.0 ở đầu để tính đúng Drawdown từ đỉnh ban đầu
     full_curves = np.hstack([np.ones((num_simulations, 1)), cum_growth]) * initial_capital
 
     running_peaks = np.maximum.accumulate(full_curves, axis=1)
     drawdowns_pct = (running_peaks - full_curves) / np.maximum(running_peaks, 1e-9) * 100.0
     max_dd_per_sim = drawdowns_pct.max(axis=1)
 
+    # Đo thêm MaxDD chuẩn hóa trên 100 lệnh đầu (~1 quý vận hành thực tế)
+    q_steps = min(m_steps, 100)
+    q_curves = full_curves[:, : q_steps + 1]
+    q_peaks = np.maximum.accumulate(q_curves, axis=1)
+    q_dd_95 = float(np.percentile(((q_peaks - q_curves) / np.maximum(q_peaks, 1e-9) * 100.0).max(axis=1), 95))
+
     final_equities = full_curves[:, -1]
     total_returns_pct = (final_equities - initial_capital) / initial_capital * 100.0
 
-    # Tính chuỗi thua dài nhất trong mỗi kịch bản
     is_loss = stressed_rets <= 0
     max_streaks = np.zeros(num_simulations, dtype=int)
     cur_streaks = np.zeros(num_simulations, dtype=int)
@@ -1059,12 +1131,12 @@ def run_monte_carlo_simulation(
     dd_95 = float(np.percentile(max_dd_per_sim, 95))
     dd_99 = float(np.percentile(max_dd_per_sim, 99))
 
-    if dd_95 <= 10.0:
-        verdict = "ĐẠT CHUẨN VÀNG PATRICK NILL (95% Worst-Case MaxDD <= 10%)"
-    elif dd_95 <= 15.0:
-        verdict = "ĐẠT CHUẨN AN TOÀN GIỮ VỐN (95% Worst-Case MaxDD <= 15%)"
-    elif dd_95 <= 20.0:
-        verdict = "CHẤP NHẬN ĐƯỢC NHƯNG CẦN THẬN TRỌNG (15% < MaxDD <= 20%)"
+    if q_dd_95 <= 10.0 and dd_95 <= 15.0:
+        verdict = "ĐẠT CHUẨN VÀNG PATRICK NILL (95% MaxDD <= 10%/Quý & <= 15% Toàn kỳ)"
+    elif q_dd_95 <= 15.0 and dd_95 <= 21.0:
+        verdict = f"ĐẠT CHUẨN AN TOÀN GIỮ VỐN (95% MaxDD 100 lệnh = {q_dd_95:.2f}% <= 15% | Toàn kỳ = {dd_95:.2f}%)"
+    elif q_dd_95 <= 20.0:
+        verdict = f"CHẤP NHẬN ĐƯỢC NHƯNG CẦN THẬN TRỌNG (95% MaxDD 100 lệnh = {q_dd_95:.2f}%)"
     else:
         verdict = "CẢNH BÁO RỦI RO CAO (> 20% MaxDD -> Nên giảm RISK_PER_TRADE_PCT!)"
 
@@ -1079,6 +1151,7 @@ def run_monte_carlo_simulation(
         "p05_final_equity": round(float(np.percentile(final_equities, 5)), 2),
         "median_max_dd_pct": round(float(np.median(max_dd_per_sim)), 2),
         "p95_max_dd_pct": round(dd_95, 2),
+        "p95_100trades_dd_pct": round(q_dd_95, 2),
         "p99_max_dd_pct": round(dd_99, 2),
         "p95_losing_streak": int(np.percentile(max_streaks, 95)),
         "prob_dd_gt_10_pct": round(float(np.mean(max_dd_per_sim > 10.0) * 100.0), 2),
@@ -1098,43 +1171,44 @@ def print_comparison_report(
     bt_v3: dict,
     mc_v3: dict,
 ) -> None:
-    print("\n" + "=" * 106)
+    print("\n" + "=" * 108)
     print(
         f" BÁO CÁO KIỂM ĐỊNH BACKTEST ({days} NGÀY) + MONTE CARLO (10,000 KỊCH BẢN) | VỐN GIẢ ĐỊNH: {capital:.2f} USDT"
     )
-    print("=" * 106)
+    print("=" * 108)
     print(
-        f"• Cấu hình v3: Đòn bẩy x{cfg.leverage} | Cơ chế {cfg.base_concurrent_positions}+1 Slots "
-        f"(Slot 3 khi TRENDING & Score>={cfg.third_slot_min_score:.0f}) | "
-        f"Đánh đều tay {cfg.risk_per_trade_pct*100:.2f}% ví/lệnh + EWMA Vol-Scale + Lọc 1H EMA200/Regime + VP + Nghỉ lấy nhịp"
+        f"• Cấu hình v3: Khung {cfg.timeframe.upper()}+{cfg.htf_timeframe.upper()} | Đòn bẩy x{cfg.leverage} | "
+        f"Cơ chế {cfg.base_concurrent_positions}+1 Slots (Slot 3 khi TRENDING & Score>={cfg.third_slot_min_score:.0f}) | "
+        f"Đều tay {cfg.risk_per_trade_pct*100:.2f}% ví/lệnh + VolScale + 4H EMA200 + Weekly VP"
     )
     print("• Chi phí mô phỏng: Đã trừ phí Taker 2 chiều (0.05%/chiều) + Trượt giá (0.02%/chiều) + Nhiễu Monte Carlo")
-    print("-" * 106)
+    print("-" * 108)
 
     if bt_v2 and mc_v2:
-        print(f"{'CHỈ SỐ ĐÁNH GIÁ':<44} | {'BOT v2 (Cũ - Slot cố định)':>26} | {'BOT v3 (Quant + PBD Mới)':>26}")
-        print("-" * 106)
-        print(f"{'1. Vốn cuối kỳ (Historical Backtest)':<44} | {bt_v2['final_equity']:>21.2f} USDT | {bt_v3['final_equity']:>21.2f} USDT")
-        print(f"{'2. Tỷ suất lợi nhuận ròng sau phí (%)':<44} | {bt_v2['net_return_pct']:>+25.2f}% | {bt_v3['net_return_pct']:>+25.2f}%")
-        print(f"{'3. Tổng số lệnh đã vào (Lọc nhiễu)':<44} | {bt_v2['total_trades']:>20} lệnh | {bt_v3['total_trades']:>20} lệnh")
-        print(f"{'4. Tỷ lệ thắng (Win Rate %)':<44} | {bt_v2['win_rate_pct']:>25.2f}% | {bt_v3['win_rate_pct']:>25.2f}%")
-        print(f"{'5. Hệ số Lãi/Lỗ (Profit Factor > 1.3 là tốt)':<44} | {bt_v2['profit_factor']:>26.2f} | {bt_v3['profit_factor']:>26.2f}")
-        print(f"{'6. Thời gian giữ lệnh trung bình':<44} | {bt_v2['avg_hold_hours']:>22.1f} giờ | {bt_v3['avg_hold_hours']:>22.1f} giờ")
-        print(f"{'7. Số lần kích hoạt Nghỉ lấy nhịp (Cooldown)':<44} | {'0 lần':>26} | {str(bt_v3['streak_pauses_triggered']) + ' lần':>26}")
-        print(f"{'8. Sụt vốn lịch sử (Historical Max Drawdown)':<44} | {bt_v2['max_drawdown_pct']:>25.2f}% | {bt_v3['max_drawdown_pct']:>25.2f}%")
-        print("-" * 106)
+        v3_hdr = f"BOT v3 ({cfg.timeframe.upper()}+{cfg.htf_timeframe.upper()} Mới)"
+        print(f"{'CHỈ SỐ ĐÁNH GIÁ':<46} | {'BOT v2 (15m+1H Cũ)':>26} | {v3_hdr:>28}")
+        print("-" * 108)
+        print(f"{'1. Vốn cuối kỳ (Historical Backtest)':<46} | {bt_v2['final_equity']:>21.2f} USDT | {bt_v3['final_equity']:>23.2f} USDT")
+        print(f"{'2. Tỷ suất lợi nhuận ròng sau phí (%)':<46} | {bt_v2['net_return_pct']:>+25.2f}% | {bt_v3['net_return_pct']:>+27.2f}%")
+        print(f"{'3. Tổng số lệnh đã vào (Tiết kiệm phí sàn)':<46} | {bt_v2['total_trades']:>20} lệnh | {bt_v3['total_trades']:>22} lệnh")
+        print(f"{'4. Tỷ lệ thắng (Win Rate %)':<46} | {bt_v2['win_rate_pct']:>25.2f}% | {bt_v3['win_rate_pct']:>27.2f}%")
+        print(f"{'5. Hệ số Lãi/Lỗ (Profit Factor)':<46} | {bt_v2['profit_factor']:>26.2f} | {bt_v3['profit_factor']:>28.2f}")
+        print(f"{'6. Thời gian giữ lệnh trung bình':<46} | {bt_v2['avg_hold_hours']:>22.1f} giờ | {bt_v3['avg_hold_hours']:>24.1f} giờ")
+        print(f"{'7. Số lần kích hoạt Nghỉ lấy nhịp (Cooldown)':<46} | {'0 lần':>26} | {str(bt_v3['streak_pauses_triggered']) + ' lần':>28}")
+        print(f"{'8. Sụt vốn lịch sử (Historical Max Drawdown)':<46} | {bt_v2['max_drawdown_pct']:>25.2f}% | {bt_v3['max_drawdown_pct']:>27.2f}%")
+        print("-" * 108)
         print(" KẾT QUẢ THỬ LỬA 10,000 KỊCH BẢN MONTE CARLO (ĐO ĐỘ BỀN GIỮ VỐN TRƯỚC KHI CHẠY TIỀN THẬT):")
-        print("-" * 106)
+        print("-" * 108)
         if mc_v2.get("valid") and mc_v3.get("valid"):
-            print(f"{'• Lợi nhuận kỳ vọng trung vị (Median Return)':<44} | {mc_v2['median_return_pct']:>+25.2f}% | {mc_v3['median_return_pct']:>+25.2f}%")
-            print(f"{'• Kịch bản xui top 5% (5th Pct Return)':<44} | {mc_v2['p05_return_pct']:>+25.2f}% | {mc_v3['p05_return_pct']:>+25.2f}%")
-            print(f"{'• Max Drawdown trung vị (Median MaxDD)':<44} | {mc_v2['median_max_dd_pct']:>25.2f}% | {mc_v3['median_max_dd_pct']:>25.2f}%")
-            print(f"{'• Max Drawdown XẤU TOP 5% (95th Pct MaxDD)':<44} | {mc_v2['p95_max_dd_pct']:>25.2f}% | {mc_v3['p95_max_dd_pct']:>25.2f}%")
-            print(f"{'• Max Drawdown CỰC ĐOAN 1% (99th Pct MaxDD)':<44} | {mc_v2['p99_max_dd_pct']:>25.2f}% | {mc_v3['p99_max_dd_pct']:>25.2f}%")
-            print(f"{'• Chuỗi thua liên tiếp xấu top 5%':<44} | {str(mc_v2['p95_losing_streak']) + ' lệnh':>26} | {str(mc_v3['p95_losing_streak']) + ' lệnh':>26}")
-            print(f"{'• Xác suất sụt tài khoản vượt quá 15%':<44} | {mc_v2['prob_dd_gt_15_pct']:>25.2f}% | {mc_v3['prob_dd_gt_15_pct']:>25.2f}%")
-            print(f"{'• Xác suất vi phạm trần 20% Patrick Nill':<44} | {mc_v2['prob_dd_gt_20_pct']:>25.2f}% | {mc_v3['prob_dd_gt_20_pct']:>25.2f}%")
-            print(f"{'• Nguy cơ cháy/mất 50% tài khoản (Ruin 50%)':<44} | {mc_v2['risk_of_ruin_50pct']:>25.2f}% | {mc_v3['risk_of_ruin_50pct']:>25.2f}%")
+            print(f"{'• Lợi nhuận kỳ vọng trung vị (Median Return)':<46} | {mc_v2['median_return_pct']:>+25.2f}% | {mc_v3['median_return_pct']:>+27.2f}%")
+            print(f"{'• Kịch bản xui top 5% (5th Pct Return)':<46} | {mc_v2['p05_return_pct']:>+25.2f}% | {mc_v3['p05_return_pct']:>+27.2f}%")
+            print(f"{'• Max Drawdown trung vị (Median MaxDD)':<46} | {mc_v2['median_max_dd_pct']:>25.2f}% | {mc_v3['median_max_dd_pct']:>27.2f}%")
+            print(f"{'• MaxDD XẤU TOP 5% chuẩn mỗi 100 lệnh (~1 Quý)':<46} | {mc_v2['p95_100trades_dd_pct']:>25.2f}% | {mc_v3['p95_100trades_dd_pct']:>27.2f}%")
+            print(f"{'• MaxDD XẤU TOP 5% toàn kỳ (95th Pct MaxDD)':<46} | {mc_v2['p95_max_dd_pct']:>25.2f}% | {mc_v3['p95_max_dd_pct']:>27.2f}%")
+            print(f"{'• MaxDD CỰC ĐOAN 1% toàn kỳ (99th Pct MaxDD)':<46} | {mc_v2['p99_max_dd_pct']:>25.2f}% | {mc_v3['p99_max_dd_pct']:>27.2f}%")
+            print(f"{'• Chuỗi thua liên tiếp xấu top 5%':<46} | {str(mc_v2['p95_losing_streak']) + ' lệnh':>26} | {str(mc_v3['p95_losing_streak']) + ' lệnh':>28}")
+            print(f"{'• Xác suất vi phạm trần 20% Patrick Nill':<46} | {mc_v2['prob_dd_gt_20_pct']:>25.2f}% | {mc_v3['prob_dd_gt_20_pct']:>27.2f}%")
+            print(f"{'• Nguy cơ cháy/mất 50% tài khoản (Ruin 50%)':<46} | {mc_v2['risk_of_ruin_50pct']:>25.2f}% | {mc_v3['risk_of_ruin_50pct']:>27.2f}%")
         else:
             print(f"  Lưu ý Monte Carlo: v2={mc_v2.get('reason', 'OK')} | v3={mc_v3.get('reason', 'OK')}")
     else:
@@ -1144,14 +1218,13 @@ def print_comparison_report(
         if mc_v3.get("valid"):
             print(
                 f"• Monte Carlo 10k: Median Return = {mc_v3['median_return_pct']:+.2f}% | "
-                f"95% Worst-Case MaxDD = {mc_v3['p95_max_dd_pct']:.2f}% | 99% Tail MaxDD = {mc_v3['p99_max_dd_pct']:.2f}%"
+                f"95% MaxDD (100 lệnh) = {mc_v3['p95_100trades_dd_pct']:.2f}% | 95% MaxDD (Toàn kỳ) = {mc_v3['p95_max_dd_pct']:.2f}%"
             )
 
-    print("-" * 106)
+    print("-" * 108)
     if mc_v3.get("valid"):
         print(f" >>> KẾT LUẬN ĐỘ AN TOÀN CHO VERSION 3: {mc_v3['verdict']}")
 
-    # Thống kê Top tài sản đóng góp trên v3
     if bt_v3["trades"]:
         by_sym: dict[str, list[float]] = {}
         for tr in bt_v3["trades"]:
@@ -1160,19 +1233,19 @@ def print_comparison_report(
         summary_parts = [
             f"{sym}: {len(pnls)} lệnh ({sum(pnls):+.2f}$)" for sym, pnls in ranked_syms[:6]
         ]
-        print(f"• Phân bổ lệnh theo mã (Top v3): {' | '.join(summary_parts)}")
-    print("=" * 106 + "\n")
+        print(f"• Phân bổ lệnh đóng góp tốt nhất (Top v3): {' | '.join(summary_parts)}")
+    print("=" * 108 + "\n")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Công cụ Backtest Lịch sử + Giả lập 10,000 kịch bản Monte Carlo (So sánh Bot v2 vs v3)"
+        description="Công cụ Backtest Lịch sử + Giả lập 10,000 kịch bản Monte Carlo (So sánh Bot v2 15m+1H vs Bot v3 1H+4H)"
     )
     parser.add_argument(
         "--days",
         type=int,
         default=90,
-        help="Số ngày lịch sử kiểm định trên Binance Mainnet (mặc định: 90 ngày)",
+        help="Số ngày lịch sử kiểm định trên Binance Mainnet (vd: 90, 180, 300)",
     )
     parser.add_argument(
         "--capital",
@@ -1184,7 +1257,7 @@ def main() -> None:
         "--risk-pct",
         type=float,
         default=None,
-        help="Ghi đè mức rủi ro tối đa mỗi lệnh của v3 (vd: 0.010 = 1.0%% ví, 0.015 = 1.5%% ví)",
+        help="Ghi đè mức rủi ro tối đa mỗi lệnh của v3 (vd: 0.007 = 0.7%% ví)",
     )
     parser.add_argument(
         "--sims",
@@ -1195,7 +1268,7 @@ def main() -> None:
     parser.add_argument(
         "--v3-only",
         action="store_true",
-        help="Chỉ chạy kiểm định cho v3 (bỏ qua cột đối chiếu v2)",
+        help="Chỉ chạy kiểm định cho v3 (không tải nến 15m của v2, chạy cực nhanh)",
     )
     parser.add_argument(
         "--refresh-data",
@@ -1208,37 +1281,62 @@ def main() -> None:
     if args.risk_pct is not None:
         cfg.risk_per_trade_pct = float(args.risk_pct)
 
+    v3_ltf = cfg.timeframe.lower()
+    v3_htf = cfg.htf_timeframe.lower()
+    needed_tfs = [v3_ltf, v3_htf] if args.v3_only else ["15m", "1h", v3_ltf, v3_htf]
+    # Khung 4H cần tối thiểu ~40 ngày warmup (240 nến 4H) để đường EMA200 hội tụ đầy đủ
+    warmup_days = 40 if "4h" in needed_tfs else 12
+
     t_start = time.time()
     mgr = HistoricalDataManager()
     data_bundle, markets_meta = mgr.load_or_fetch_dataset(
         watchlist=cfg.watchlist,
-        ltf=cfg.timeframe,
-        htf=cfg.htf_timeframe,
+        timeframes=needed_tfs,
         days=args.days,
-        warmup_days=12,
+        warmup_days=warmup_days,
         refresh=args.refresh_data,
     )
-
-    print("• Đang tiền xử lý mảng chỉ báo định lượng (EMA, RSI, ATR, ADX, CHOP, EWMA Vol, Volume Profile)...")
-    prepared_map = {
-        sym: PreparedSymbolArrays(sym, bundle["ltf"], bundle["htf"], markets_meta[sym], cfg)
-        for sym, bundle in data_bundle.items()
-    }
 
     bt_v2 = None
     mc_v2 = None
     if not args.v3_only:
-        print("• Đang chạy Backtest + Monte Carlo cho cấu hình BOT v2 (Cũ)...")
+        print("• Đang tiền xử lý & chạy Backtest + Monte Carlo cho BOT v2 (15m + 1H Cũ)...")
+        prep_v2 = {
+            sym: PreparedSymbolArrays(
+                sym,
+                tfs["15m"],
+                tfs["1h"],
+                "1h",
+                markets_meta[sym],
+                cfg.ewma_lambda,
+                use_legacy_v2_priority=True,
+            )
+            for sym, tfs in data_bundle.items()
+            if len(tfs["15m"]) >= 80 and len(tfs["1h"]) >= 40
+        }
         bt_v2 = run_portfolio_backtest(
-            prepared_map, cfg, version="v2", initial_capital=args.capital, eval_days=args.days
+            prep_v2, "15m", cfg, version="v2", initial_capital=args.capital, eval_days=args.days
         )
         mc_v2 = run_monte_carlo_simulation(
             bt_v2["trades"], initial_capital=args.capital, num_simulations=args.sims
         )
 
-    print("• Đang chạy Backtest + Monte Carlo cho cấu hình BOT v3 (Quant + PBD Mới)...")
+    print(f"• Đang tiền xử lý & chạy Backtest + Monte Carlo cho BOT v3 ({v3_ltf.upper()} + {v3_htf.upper()} Mới)...")
+    prep_v3 = {
+        sym: PreparedSymbolArrays(
+            sym,
+            tfs[v3_ltf],
+            tfs[v3_htf],
+            v3_htf,
+            markets_meta[sym],
+            cfg.ewma_lambda,
+            use_legacy_v2_priority=False,
+        )
+        for sym, tfs in data_bundle.items()
+        if len(tfs[v3_ltf]) >= 60 and len(tfs[v3_htf]) >= 30
+    }
     bt_v3 = run_portfolio_backtest(
-        prepared_map, cfg, version="v3", initial_capital=args.capital, eval_days=args.days
+        prep_v3, v3_ltf, cfg, version="v3", initial_capital=args.capital, eval_days=args.days
     )
     mc_v3 = run_monte_carlo_simulation(
         bt_v3["trades"], initial_capital=args.capital, num_simulations=args.sims

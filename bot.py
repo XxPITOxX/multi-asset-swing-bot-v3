@@ -120,8 +120,9 @@ def print_portfolio_status(
         f" BẢNG XẾP HẠNG TỐI ƯU v3 (Ngưỡng vào lệnh: Score >= {cfg.min_signal_score:.0f}/100 | Lọc Regime + Volume Profile)"
     )
     print("-" * 108)
+    htf_lbl = cfg.htf_timeframe.upper()
     header = (
-        f"{'#':<3} {'Tài sản':<15} {'Giá':>10} {'1H Bias':>8} {'Regime (1H)':>14} "
+        f"{'#':<3} {'Tài sản':<15} {'Giá':>10} {htf_lbl + ' Bias':>8} {'Regime (' + htf_lbl + ')':>14} "
         f"{'VP Zone':>10} {'POC':>10} {'VolScale':>9} {'Tín hiệu':>9} {'Score':>6}"
     )
     print(header)
