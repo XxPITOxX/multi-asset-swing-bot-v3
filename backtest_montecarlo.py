@@ -10,9 +10,9 @@ import ccxt
 import numpy as np
 import pandas as pd
 
-from config import BASE_DIR, MultiBotV3Config, classify_asset_group
+from config import BASE_DIR, MultiBotV3Config, classify_asset_category
 from indicators import enrich_indicators
-from strategy import calculate_sl_tp_levels, compute_vol_scale_factor
+from strategy import calculate_sl_tp_levels, compute_dynamic_structure_bonus, compute_vol_scale_factor
 
 
 CACHE_DIR = BASE_DIR / "backtest_cache"
@@ -106,36 +106,51 @@ class HistoricalDataManager:
         refresh: bool = False,
     ) -> tuple[dict[str, dict[str, pd.DataFrame]], dict[str, dict]]:
         meta_path = CACHE_DIR / "mainnet_markets_meta.json"
+        markets_meta = {}
         if meta_path.exists() and not refresh:
-            markets_meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        else:
-            print("• Đang tải thông số thị trường Binance Mainnet USD-M Futures...")
-            markets = self.exchange.load_markets()
-            markets_meta = {}
-            for sym in watchlist:
-                m = markets.get(sym)
-                if not m:
-                    continue
-                status = str((m.get("info") or {}).get("status") or "TRADING")
-                if not m.get("active", True) or status != "TRADING":
-                    continue
-                base = sym.split("/")[0].upper()
-                limits = m.get("limits") or {}
-                prec = m.get("precision") or {}
-                min_notional = float((limits.get("cost") or {}).get("min") or 5.0)
-                min_amount = float((limits.get("amount") or {}).get("min") or 0.001)
-                amount_step = float(prec.get("amount") or min_amount)
-                utype = str((m.get("info") or {}).get("underlyingType") or "")
-                markets_meta[sym] = {
-                    "symbol": sym,
-                    "base": base,
-                    "min_notional": min_notional,
-                    "min_amount": min_amount,
-                    "amount_step": amount_step if amount_step > 0 else min_amount,
-                    "underlying_type": utype,
-                    "max_notional_5x": DEFAULT_5X_MAX_NOTIONAL.get(base, 25_000.0),
-                }
-            meta_path.write_text(json.dumps(markets_meta, indent=2), encoding="utf-8")
+            try:
+                markets_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                markets_meta = {}
+
+        missing_in_meta = [s for s in watchlist if s not in markets_meta]
+        if not markets_meta or missing_in_meta or refresh:
+            try:
+                print("• Đang đồng bộ thông số thị trường Binance Mainnet cho danh mục watchlist.txt...")
+                markets = self.exchange.load_markets()
+                for sym in watchlist:
+                    m = markets.get(sym)
+                    if not m:
+                        continue
+                    status = str((m.get("info") or {}).get("status") or "TRADING")
+                    if not m.get("active", True) or status != "TRADING":
+                        continue
+                    base = sym.split("/")[0].upper()
+                    limits = m.get("limits") or {}
+                    prec = m.get("precision") or {}
+                    min_notional = float((limits.get("cost") or {}).get("min") or 5.0)
+                    min_amount = float((limits.get("amount") or {}).get("min") or 0.001)
+                    amount_step = float(prec.get("amount") or min_amount)
+                    utype = str((m.get("info") or {}).get("underlyingType") or "")
+                    default_cap = (
+                        1_000_000.0
+                        if classify_asset_category(sym, utype) == "CRYPTO"
+                        else 10_000.0
+                    )
+                    markets_meta[sym] = {
+                        "symbol": sym,
+                        "base": base,
+                        "min_notional": min_notional,
+                        "min_amount": min_amount,
+                        "amount_step": amount_step if amount_step > 0 else min_amount,
+                        "underlying_type": utype,
+                        "max_notional_5x": DEFAULT_5X_MAX_NOTIONAL.get(base, default_cap),
+                    }
+                meta_path.write_text(json.dumps(markets_meta, indent=2), encoding="utf-8")
+            except Exception as exc:
+                if not markets_meta:
+                    raise
+                print(f"  (Đang chạy ngoại tuyến với thông số cache sẵn có: {exc})")
 
         unique_tfs = list(dict.fromkeys(t.strip().lower() for t in timeframes))
         now_ms = int(time.time() * 1000)
@@ -209,6 +224,7 @@ class HistoricalDataManager:
             cached_path = self._find_compatible_cache(base, timeframe, total_span_days)
             if cached_path is not None:
                 df = pd.read_csv(cached_path)
+                df = df[df["timestamp"] >= since_ms].reset_index(drop=True)
                 df["datetime"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
                 return df
 
@@ -219,6 +235,7 @@ class HistoricalDataManager:
                     p1h = self._find_compatible_cache(base, "1h", total_span_days)
                     if p1h is not None:
                         src_1h = pd.read_csv(p1h)
+                        src_1h = src_1h[src_1h["timestamp"] >= since_ms].reset_index(drop=True)
                 if src_1h is not None and not src_1h.empty:
                     df4h = resample_ohlcv_df(src_1h, 14_400_000)
                     out_file = CACHE_DIR / f"{base}_4h_{total_span_days}d.csv"
@@ -356,9 +373,10 @@ class PreparedSymbolArrays:
         self.meta = meta
         utype = meta.get("underlying_type", "")
         if use_legacy_v2_priority:
-            self.asset_group, self.priority_bonus = classify_v2_legacy_priority(symbol, utype)
+            self.asset_group, self.legacy_priority_bonus = classify_v2_legacy_priority(symbol, utype)
         else:
-            self.asset_group, self.priority_bonus = classify_asset_group(symbol, utype)
+            self.asset_group = classify_asset_category(symbol, utype)
+            self.legacy_priority_bonus = 0.0
 
         ltf = enrich_indicators(df_ltf_raw, ewma_lambda=ewma_lambda)
         htf = enrich_indicators(df_htf_raw, ewma_lambda=ewma_lambda)
@@ -377,6 +395,8 @@ class PreparedSymbolArrays:
         self.atr = ltf["atr"].to_numpy(dtype=float)
         self.macd_hist = ltf["macd_hist"].to_numpy(dtype=float)
         self.ltf_chop = np.nan_to_num(ltf["chop"].to_numpy(dtype=float), nan=50.0)
+        self.ltf_ker = np.nan_to_num(ltf["ker"].to_numpy(dtype=float), nan=0.25)
+        self.ltf_clean = np.nan_to_num(ltf["body_cleanliness"].to_numpy(dtype=float), nan=0.45)
         self.vol_ratio = np.nan_to_num(ltf["vol_ratio"].to_numpy(dtype=float), nan=1.0)
         self.ewma_vol_ratio = np.nan_to_num(ltf["ewma_vol_ratio"].to_numpy(dtype=float), nan=1.0)
         self.atr_spike_ratio = np.nan_to_num(ltf["atr_spike_ratio"].to_numpy(dtype=float), nan=1.0)
@@ -393,6 +413,7 @@ class PreparedSymbolArrays:
         self.h_plus_di = np.nan_to_num(htf["plus_di"].to_numpy(dtype=float), nan=20.0)
         self.h_minus_di = np.nan_to_num(htf["minus_di"].to_numpy(dtype=float), nan=20.0)
         self.h_chop = np.nan_to_num(htf["chop"].to_numpy(dtype=float), nan=50.0)
+        self.h_ker = np.nan_to_num(htf["ker"].to_numpy(dtype=float), nan=0.25)
         self.h_ewma_vol_ratio = np.nan_to_num(htf["ewma_vol_ratio"].to_numpy(dtype=float), nan=1.0)
 
 
@@ -602,7 +623,7 @@ def evaluate_bar_signal(
         ideal_rsi = 54.0 if side == "LONG" else 46.0
         score += max(2.0, 10.0 - abs(c_rsi - ideal_rsi) * 0.55)
         score += 5.0 if 0.65 <= atr_spike <= 1.35 else (3.0 if atr_spike <= 1.75 else 1.0)
-        score += min(10.0, prep.priority_bonus)
+        score += min(10.0, prep.legacy_priority_bonus)
 
         if score < 58.0:
             return None
@@ -720,7 +741,10 @@ def evaluate_bar_signal(
     ideal_rsi = 53.0 if side == "LONG" else 47.0
     score += max(1.0, 6.5 - abs(c_rsi - ideal_rsi) * 0.35)
     score += 3.5 if 0.65 <= vol_heat <= 1.25 else (2.0 if vol_heat <= 1.65 else 0.5)
-    score += min(10.0, prep.priority_bonus)
+    dyn_struct_bonus = compute_dynamic_structure_bonus(
+        float(prep.ltf_ker[i]), float(prep.h_ker[h_idx]), float(prep.ltf_clean[i])
+    )
+    score += min(10.0, dyn_struct_bonus)
 
     if score < cfg.min_signal_score:
         return None
@@ -1227,13 +1251,24 @@ def print_comparison_report(
 
     if bt_v3["trades"]:
         by_sym: dict[str, list[float]] = {}
+        by_year: dict[str, list[float]] = {}
         for tr in bt_v3["trades"]:
             by_sym.setdefault(tr.symbol.split("/")[0], []).append(tr.net_pnl_usdt)
+            yr = pd.to_datetime(tr.entry_ts, unit="ms", utc=True).strftime("%Y")
+            by_year.setdefault(yr, []).append(tr.net_pnl_usdt)
+
+        if len(by_year) > 1 or days >= 365:
+            yr_parts = [
+                f"Năm {yr}: {len(pnls)} lệnh ({sum(pnls):+.2f}$, WR={sum(1 for x in pnls if x > 0)/len(pnls)*100:.1f}%)"
+                for yr, pnls in sorted(by_year.items())
+            ]
+            print(f"• Hiệu suất v3 theo từng năm   : {' | '.join(yr_parts)}")
+
         ranked_syms = sorted(by_sym.items(), key=lambda kv: sum(kv[1]), reverse=True)
         summary_parts = [
             f"{sym}: {len(pnls)} lệnh ({sum(pnls):+.2f}$)" for sym, pnls in ranked_syms[:6]
         ]
-        print(f"• Phân bổ lệnh đóng góp tốt nhất (Top v3): {' | '.join(summary_parts)}")
+        print(f"• Phân bổ lệnh đóng góp tốt nhất: {' | '.join(summary_parts)}")
     print("=" * 108 + "\n")
 
 
@@ -1277,7 +1312,7 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    cfg = MultiBotV3Config.from_env()
+    cfg = MultiBotV3Config.from_env(require_credentials=False)
     if args.risk_pct is not None:
         cfg.risk_per_trade_pct = float(args.risk_pct)
 

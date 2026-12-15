@@ -6,7 +6,8 @@ Phiên bản **v3** độc lập hoàn toàn với bản **v2**, giữ trọn tr
 
 1. **Dịch chuyển lên Khung Swing `1H + 4H`, Cơ chế `2+1 Slot` & Đi vốn đều tay `0.70%` kiểu Patrick Nill**
    - **Khung `1H` vào lệnh + `4H` lọc chu kỳ vĩ mô**: Loại bỏ râu nến quét thanh khoản của khung `15m`, cắt giảm **>60% tổng phí giao dịch Taker** nộp cho sàn và không mở `LONG` ngược chu kỳ giảm lớn của `4H EMA200`.
-   - **Xóa bỏ thiên vị `BTC/ETH`**: Chấm điểm ưu tiên công bằng theo độ mượt cấu trúc thực tế (`XAU` 9.5đ, `TradFi` 9.0đ, `SOL` 7.5đ, `BTC/ETH` 7.0đ).
+   - **Xóa bỏ thiên vị tĩnh theo tên mã (`Kaufman KER` Động)**: Thay vì gán điểm cứng theo quá khứ, bot đo trực tiếp **Độ mượt đường đi giá động (`Kaufman Efficiency Ratio + Candle Cleanliness`)** theo thời gian thực (`2.0 – 10.0đ`). Tài sản nào đang đi sóng mượt, ít râu quét SL sẽ tự động được ưu tiên; tài sản nào đang co giật nhiễu sẽ tự động hạ điểm.
+   - **Quản lý rổ tài sản tại 1 file duy nhất (`watchlist.txt`)**: Muốn thêm/bớt mã chỉ cần gõ mã ngắn gọn (`BTC`, `XAU`, `NVDA`, `AAPL`...) hoặc thêm dấu `#` để tắt tạm thời trong `watchlist.txt`, không cần chạm vào bất kỳ file code nào.
    - **Cơ chế `2+1 Slot` & Đi vốn đều tay `0.70%` ví/lệnh**: Mặc định tối đa 2 vị thế; chỉ mở Slot thứ 3 khi `Regime = TRENDING` & `Score >= 84`. Tự co nhỏ thêm theo **EWMA/GARCH ($\lambda = 0.94$)** khi biến động tăng.
 
 2. **Bộ lọc Chế độ Thị trường & Đồng thuận Chu kỳ Vĩ mô 4H (`4H EMA200 + DI + ADX/CHOP`)**
@@ -34,9 +35,12 @@ Phiên bản **v3** độc lập hoàn toàn với bản **v2**, giữ trọn tr
 # Reset thủ công trạng thái Nghỉ lấy nhịp (nếu cần khi test)
 .\.venv\Scripts\python.exe bot.py --reset-streak
 
-# Chạy Backtest 90 ngày trên dữ liệu Binance Mainnet + 10,000 kịch bản Monte Carlo (so sánh v2 vs v3)
-.\.venv\Scripts\python.exe backtest_montecarlo.py --days 90 --capital 500
+# Tra cứu nhanh danh sách mã Hàng hóa / Cổ phiếu TradFi / Crypto đang có trên Binance Futures
+.\.venv\Scripts\python.exe bot.py --discover
+.\.venv\Scripts\python.exe bot.py --discover tradfi
 
-# Thử nghiệm với mức vốn và mức % rủi ro mỗi lệnh khác nhau (đọc từ cache chỉ mất ~7 giây)
-.\.venv\Scripts\python.exe backtest_montecarlo.py --days 90 --capital 200 --risk-pct 0.008
+# Chạy Backtest 300 ngày, 2 năm (730 ngày) hoặc 3 năm (1095 ngày) + 10,000 kịch bản Monte Carlo
+.\.venv\Scripts\python.exe backtest_montecarlo.py --days 300 --capital 500
+.\.venv\Scripts\python.exe backtest_montecarlo.py --days 730 --capital 500
+.\.venv\Scripts\python.exe backtest_montecarlo.py --days 1095 --capital 500
 ```

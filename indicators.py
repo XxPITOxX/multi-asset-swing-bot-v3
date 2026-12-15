@@ -109,6 +109,31 @@ def compute_ewma_volatility(
     return ewma_vol, ewma_vol_ratio
 
 
+def compute_kaufman_efficiency_ratio(close: pd.Series, period: int = 24) -> pd.Series:
+    """
+    Kaufman Efficiency Ratio (KER) trong đoạn [0.0, 1.0]:
+        KER_t = |Close_t - Close_{t-N}| / Sum_{k=1..N} |Close_{t-k+1} - Close_{t-k}|
+    Đo độ mượt thực tế của đường đi giá:
+    - Càng gần 1.0: Sóng đi thẳng, dứt khoát, rất ít nhiễu quét hai đầu.
+    - Càng gần 0.0: Giá giật lên giật xuống tại chỗ (săn SL / râu nến nhiễu).
+    Dùng để chấm điểm chất lượng tài sản ĐỘNG theo thời gian thực thay cho điểm ưu tiên tĩnh.
+    """
+    net_change = (close - close.shift(period)).abs()
+    path_length = close.diff().abs().rolling(period, min_periods=max(5, period // 2)).sum()
+    ker = net_change / path_length.replace(0, 1e-10)
+    return ker.clip(lower=0.0, upper=1.0).fillna(0.25)
+
+
+def compute_candle_cleanliness(df: pd.DataFrame, period: int = 24) -> pd.Series:
+    """
+    Tỷ lệ Thân nến / Toàn bộ biên độ nến trung bình (0.0 - 1.0):
+    Phạt các tài sản đang trong giai đoạn rút râu quét thanh khoản liên tục, thưởng cho tài sản nến đặc mượt.
+    """
+    span = (df["high"] - df["low"]).replace(0, 1e-10)
+    body_ratio = (df["close"] - df["open"]).abs() / span
+    return body_ratio.rolling(period, min_periods=5).mean().clip(lower=0.0, upper=1.0).fillna(0.45)
+
+
 def compute_volume_profile(
     df: pd.DataFrame,
     ref_price: float,
@@ -244,6 +269,8 @@ def enrich_indicators(df: pd.DataFrame, ewma_lambda: float = 0.94) -> pd.DataFra
     ewma_vol, ewma_vol_ratio = compute_ewma_volatility(out["close"], ewma_lambda=ewma_lambda)
     out["ewma_vol"] = ewma_vol
     out["ewma_vol_ratio"] = ewma_vol_ratio
+    out["ker"] = compute_kaufman_efficiency_ratio(out["close"], 24)
+    out["body_cleanliness"] = compute_candle_cleanliness(out, 24)
 
     out["vol_sma20"] = out["volume"].rolling(20, min_periods=5).mean()
     out["vol_ratio"] = out["volume"] / out["vol_sma20"].replace(0, 1e-10)

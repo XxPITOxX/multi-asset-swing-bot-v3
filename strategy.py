@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 import pandas as pd
-from config import MultiBotV3Config, classify_asset_group
+from config import MultiBotV3Config, classify_asset_category
 from indicators import compute_volume_profile, enrich_indicators
 
 
@@ -244,6 +244,21 @@ def evaluate_patrick_nill_structure(
     return True, "", vp_bonus, has_pbd_consolidation
 
 
+def compute_dynamic_structure_bonus(
+    ltf_ker: float, htf_ker: float, ltf_body_cleanliness: float
+) -> float:
+    """
+    Chấm điểm độ mượt cấu trúc sóng ĐỘNG (2.0 - 10.0 điểm) hoàn toàn khách quan từ dữ liệu nến hiện tại:
+    - Kết hợp 60% Kaufman Efficiency Ratio khung lớn (4H) + 40% khung vào lệnh (1H).
+    - Cộng thưởng độ đặc thân nến (ít râu quét SL hai đầu).
+    -> Không thiên vị bất kỳ tên mã nào (BTC, XAU hay cổ phiếu mới thêm đều bình đẳng 100%).
+    """
+    blended_ker = 0.60 * float(htf_ker) + 0.40 * float(ltf_ker)
+    ker_pts = min(5.5, max(0.0, blended_ker * 13.5))
+    clean_pts = min(2.5, max(0.0, (float(ltf_body_cleanliness) - 0.25) * 6.0))
+    return round(min(10.0, max(2.0, 2.0 + ker_pts + clean_pts)), 2)
+
+
 def _compute_opportunity_score_v3(
     side: str,
     market_regime: str,
@@ -254,17 +269,17 @@ def _compute_opportunity_score_v3(
     prev: pd.Series,
     h: pd.Series,
     h_prev: pd.Series,
-    priority_bonus: float,
+    structure_bonus: float,
     vol_heat: float,
 ) -> float:
     """
-    Thang điểm chất lượng tín hiệu v3 (0 - 100 điểm):
-    1. Xu hướng 1H & Chế độ Thị trường (Regime + ADX)  : 0 - 28đ
-    2. Điểm vào 15m, Thân nến & Cấu trúc tích lũy PBD  : 0 - 24đ
+    Thang điểm chất lượng tín hiệu v3 (0 - 100 điểm - 100% khách quan, không thiên vị tên mã):
+    1. Xu hướng HTF & Chế độ Thị trường (Regime + ADX) : 0 - 28đ
+    2. Điểm vào LTF, Thân nến & Cấu trúc tích lũy PBD  : 0 - 24đ
     3. Vị trí hội tụ Volume Profile (VAH / POC / VAL)  : 0 - 13đ
     4. Xung lực MACD & Dòng tiền Volume                : 0 - 15đ
     5. Vị trí RSI & Độ êm biến động EWMA/ATR           : 0 - 10đ
-    6. Độ ưu tiên nhóm tài sản (BTC/ETH, XAU, TradFi)  : 0 - 10đ
+    6. Độ mượt đường đi giá động (Kaufman KER + Thân)  : 2 - 10đ
     """
     score = 0.0
 
@@ -322,8 +337,8 @@ def _compute_opportunity_score_v3(
     else:
         score += 0.5
 
-    # 6. Điểm ưu tiên nhóm tài sản (tối đa 10đ)
-    score += min(10.0, priority_bonus)
+    # 6. Độ mượt cấu trúc sóng động (Kaufman Efficiency Ratio + Thân nến, tối đa 10đ)
+    score += min(10.0, max(2.0, structure_bonus))
 
     return round(min(100.0, max(0.0, score)), 1)
 
@@ -359,7 +374,7 @@ def evaluate_asset_strategy(
     cfg: MultiBotV3Config,
     underlying_type: str = "",
 ) -> AssetSignalPlan:
-    asset_group, priority_bonus = classify_asset_group(symbol, underlying_type)
+    asset_group = classify_asset_category(symbol, underlying_type)
     df_ltf = enrich_indicators(df_ltf_raw, ewma_lambda=cfg.ewma_lambda)
     df_htf = enrich_indicators(df_htf_raw, ewma_lambda=cfg.ewma_lambda)
 
@@ -367,6 +382,11 @@ def evaluate_asset_strategy(
     prev = df_ltf.iloc[-3]
     h = df_htf.iloc[-2]
     h_prev = df_htf.iloc[-3]
+
+    ltf_ker = float(c["ker"]) if pd.notna(c["ker"]) else 0.25
+    htf_ker = float(h["ker"]) if pd.notna(h["ker"]) else 0.25
+    ltf_clean = float(c["body_cleanliness"]) if pd.notna(c["body_cleanliness"]) else 0.45
+    priority_bonus = compute_dynamic_structure_bonus(ltf_ker, htf_ker, ltf_clean)
 
     entry_ref = live_price if live_price > 0 else float(c["close"])
     atr_val = float(c["atr"])
@@ -465,6 +485,7 @@ def evaluate_asset_strategy(
         "htf_rsi": round(float(h["rsi"]), 1),
         "htf_adx": htf_adx_val,
         "htf_chop": htf_chop_val,
+        "structure_ker_score": priority_bonus,
         "ewma_vol_ratio": round(ewma_vol_ratio, 2),
         "vol_heat": vol_heat,
         "vol_scale_factor": vol_scale_factor,

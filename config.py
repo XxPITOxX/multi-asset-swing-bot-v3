@@ -15,44 +15,76 @@ def _get_bool(key: str, default: bool) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
-def classify_asset_group(symbol: str, underlying_type: str = "") -> tuple[str, float]:
+def normalize_watchlist_entry(raw: str) -> str:
     """
-    Phân nhóm tài sản theo độ mượt cấu trúc sóng thực tế (đã kiểm định qua 300 ngày lịch sử):
-    - XAU / Hàng hóa (9.5đ) & Cổ phiếu / ETF TradFi (9.0đ): Tôn trọng cấu trúc phiên và Volume Profile nhất.
-    - Crypto Top (7.5đ) & BTC/ETH (7.0đ): Xóa bỏ thiên vị +10đ cũ, đòi hỏi điểm kỹ thuật thật sự sắc nét mới được chọn.
+    Chuẩn hóa thông minh mọi cách gõ mã về chuẩn CCXT Binance USD-M Futures:
+    - 'BTC' hoặc 'btc'       -> 'BTC/USDT:USDT'
+    - 'NVDAUSDT'             -> 'NVDA/USDT:USDT'
+    - 'XAU/USDT:USDT'        -> 'XAU/USDT:USDT'
+    """
+    s = raw.strip().upper()
+    if not s:
+        return ""
+    if "/" in s:
+        return s if ":" in s else f"{s}:USDT"
+    if s.endswith("USDT") and len(s) > 4:
+        base = s[:-4]
+        return f"{base}/USDT:USDT"
+    return f"{s}/USDT:USDT"
+
+
+def load_watchlist_from_single_source(base_dir: Path) -> list[str]:
+    """
+    Đọc danh sách tài sản từ 1 nguồn duy nhất `watchlist.txt` (hỗ trợ comment `#` trên từng dòng).
+    Chỉ fallback sang biến môi trường `WATCHLIST` trong `.env` nếu không dùng file `watchlist.txt`.
+    """
+    wl_filename = os.getenv("WATCHLIST_FILE", "watchlist.txt").strip() or "watchlist.txt"
+    wl_path = base_dir / wl_filename
+    symbols: list[str] = []
+    seen: set[str] = set()
+
+    if wl_path.exists():
+        for raw_line in wl_path.read_text(encoding="utf-8").splitlines():
+            clean_line = raw_line.split("#", 1)[0].strip()
+            if not clean_line:
+                continue
+            for token in clean_line.replace(",", " ").split():
+                norm = normalize_watchlist_entry(token)
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    symbols.append(norm)
+        if symbols:
+            return symbols
+
+    raw_env = os.getenv("WATCHLIST", "")
+    for token in raw_env.split(","):
+        norm = normalize_watchlist_entry(token)
+        if norm and norm not in seen:
+            seen.add(norm)
+            symbols.append(norm)
+
+    if not symbols:
+        raise ValueError(
+            f"Danh sách tài sản trống! Hãy điền ít nhất 1 mã (vd: BTC, XAU, NVDA) vào file {wl_path.name}."
+        )
+    return symbols
+
+
+def classify_asset_category(symbol: str, underlying_type: str = "") -> str:
+    """
+    Tự động nhận diện nhãn nhóm tài sản từ `underlyingType` của API Binance mà KHÔNG cần sửa code
+    và KHÔNG gán điểm thiên vị cố định theo tên mã (tránh overfitting theo quá khứ).
     """
     base = symbol.split("/")[0].upper()
     utype = (underlying_type or "").upper()
 
-    if base in ("XAU", "XAG", "XPT", "XPD") or utype == "COMMODITY":
-        return "COMMODITY", 9.5
-    if utype in ("EQUITY", "HK_EQUITY", "INDEX") or base in (
-        "NVDA",
-        "SPY",
-        "QQQ",
-        "TSLA",
-        "GOOGL",
-        "AMZN",
-        "META",
-        "MU",
-        "MSFT",
-        "AAPL",
-        "COIN",
-        "MSTR",
-        "PLTR",
-        "SOXL",
-        "ANT",
-        "SNDK",
-        "SPCX",
-        "SKHYNIX",
-        "SAMSUNG",
-    ):
-        return "TRADFI", 9.0
-    if base in ("SOL", "BNB", "XRP"):
-        return "CRYPTO_TOP", 7.5
-    if base in ("BTC", "ETH"):
-        return "CRYPTO_CORE", 7.0
-    return "OTHER", 5.0
+    if utype == "COMMODITY" or base in ("XAU", "XAG", "XPT", "XPD", "WTI", "BRENT"):
+        return "COMMODITY"
+    if utype in ("EQUITY", "HK_EQUITY", "INDEX", "TRADFI"):
+        return "TRADFI"
+    if utype == "COIN" or base in ("BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE", "AVAX", "LINK"):
+        return "CRYPTO"
+    return "TRADFI" if base.isalpha() and len(base) <= 5 else "OTHER"
 
 
 @dataclass
@@ -61,6 +93,7 @@ class MultiBotV3Config:
     api_secret: str
     demo_mode: bool
 
+    watchlist_file: Path
     watchlist: list[str]
     timeframe: str
     htf_timeframe: str
@@ -135,19 +168,15 @@ class MultiBotV3Config:
     state_file: Path
 
     @classmethod
-    def from_env(cls) -> "MultiBotV3Config":
+    def from_env(cls, require_credentials: bool = True) -> "MultiBotV3Config":
         api_key = os.getenv("BINANCE_API_KEY", "").strip()
         api_secret = os.getenv("BINANCE_API_SECRET", "").strip()
-        if not api_key or not api_secret:
+        if require_credentials and (not api_key or not api_secret):
             raise ValueError("Thiếu BINANCE_API_KEY hoặc BINANCE_API_SECRET trong file .env!")
 
-        raw_watchlist = os.getenv(
-            "WATCHLIST",
-            "BTC/USDT:USDT,ETH/USDT:USDT,SOL/USDT:USDT,XAU/USDT:USDT,NVDA/USDT:USDT,SPY/USDT:USDT,QQQ/USDT:USDT,TSLA/USDT:USDT,MU/USDT:USDT",
-        )
-        watchlist = [s.strip() for s in raw_watchlist.split(",") if s.strip()]
-        if not watchlist:
-            raise ValueError("WATCHLIST không được để trống!")
+        wl_filename = os.getenv("WATCHLIST_FILE", "watchlist.txt").strip() or "watchlist.txt"
+        wl_path = BASE_DIR / wl_filename
+        watchlist = load_watchlist_from_single_source(BASE_DIR)
 
         max_pos = max(1, int(os.getenv("MAX_CONCURRENT_POSITIONS", "3")))
         base_pos = min(max_pos, max(1, int(os.getenv("BASE_CONCURRENT_POSITIONS", "2"))))
@@ -156,6 +185,7 @@ class MultiBotV3Config:
             api_key=api_key,
             api_secret=api_secret,
             demo_mode=_get_bool("DEMO_MODE", True),
+            watchlist_file=wl_path,
             watchlist=watchlist,
             timeframe=os.getenv("TIMEFRAME", "1h").strip(),
             htf_timeframe=os.getenv("HTF_TIMEFRAME", "4h").strip(),

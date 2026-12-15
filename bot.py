@@ -4,7 +4,8 @@ import sys
 import time
 from pathlib import Path
 
-from config import MultiBotV3Config
+import ccxt
+from config import MultiBotV3Config, classify_asset_category
 from exchange_client import DEFAULT_STREAK_GUARD, MultiAssetFuturesClientV3
 from strategy import AssetSignalPlan, calculate_sl_tp_levels, evaluate_asset_strategy
 
@@ -64,6 +65,50 @@ def scan_all_watchlist(
     return plans
 
 
+def discover_binance_futures_assets(cfg: MultiBotV3Config, keyword: str = "") -> None:
+    """
+    Tra cứu trực tiếp danh sách tài sản Hợp đồng Vĩnh cửu USDT trên Binance Mainnet
+    (chia theo nhóm Hàng hóa / Cổ phiếu TradFi / Crypto) để người dùng chỉ việc gõ mã ngắn vào `watchlist.txt`.
+    """
+    ex = ccxt.binance({"enableRateLimit": True, "options": {"defaultType": "future"}})
+    markets = ex.load_markets()
+    kw = (keyword or "").strip().upper()
+    current_set = set(cfg.watchlist)
+
+    grouped: dict[str, list[str]] = {"COMMODITY": [], "TRADFI": [], "CRYPTO": [], "OTHER": []}
+    for sym, m in markets.items():
+        if not m.get("swap") or m.get("quote") != "USDT" or not m.get("linear"):
+            continue
+        status = str((m.get("info") or {}).get("status") or "TRADING")
+        if not m.get("active", True) or status != "TRADING":
+            continue
+        base = str(m.get("base") or sym.split("/")[0]).upper()
+        utype = str((m.get("info") or {}).get("underlyingType") or "")
+        cat = classify_asset_category(sym, utype)
+        if kw and (kw not in base and kw not in cat and kw not in utype.upper()):
+            continue
+        tag = f"{base}*" if sym in current_set else base
+        grouped.setdefault(cat, []).append(tag)
+
+    print("\n" + "=" * 96)
+    print(f" TRA CỨU MÃ HỢP ĐỒNG VĨNH CỬU USDT TRÊN BINANCE FUTURES (Dấu * = Đang bật trong {cfg.watchlist_file.name})")
+    print("=" * 96)
+    for cat, label in [
+        ("COMMODITY", "1. HÀNG HÓA / KIM LOẠI QUÝ (COMMODITY)"),
+        ("TRADFI", "2. CỔ PHIẾU & ETF QUỐC TẾ (TRADFI)"),
+        ("CRYPTO", "3. TÀI SẢN SỐ (CRYPTO - Hiển thị tối đa 40 mã tiêu biểu)"),
+    ]:
+        items = sorted(set(grouped.get(cat, [])))
+        if not items:
+            continue
+        shown = items[:40] if (cat == "CRYPTO" and not kw) else items
+        suffix = f" ... (+{len(items) - 40} mã khác, gõ `--discover TÊN_MÃ` để lọc)" if len(items) > len(shown) else ""
+        print(f"• {label} ({len(items)} mã):")
+        print(f"  {', '.join(shown)}{suffix}\n")
+    print(f"-> Mẹo: Muốn thêm/bớt mã nào, bạn chỉ cần mở duy nhất file `{cfg.watchlist_file.name}` và gõ mã ngắn (vd: AAPL, XAG)!")
+    print("=" * 96 + "\n")
+
+
 def print_portfolio_status(
     client: MultiAssetFuturesClientV3, cfg: MultiBotV3Config, logger: logging.Logger
 ) -> None:
@@ -78,6 +123,10 @@ def print_portfolio_status(
     print("\n" + "=" * 108)
     print(f" MULTI-ASSET SWING BOT v3 (QUANT & PBD EDITION) - BẢNG ĐIỀU KHIỂN [{env_label}]")
     print("=" * 108)
+    wl_short = ", ".join(s.split("/")[0] for s in cfg.watchlist)
+    print(
+        f"• Danh mục ({len(cfg.watchlist):>2} mã): Đọc từ `{cfg.watchlist_file.name}` -> {wl_short}"
+    )
     print(
         "• Phạm vi vốn     : CHỈ VÍ USD-M FUTURES (Tuyệt đối không lấy tiền từ ví Spot/Funding)"
     )
@@ -474,7 +523,19 @@ def main() -> None:
         action="store_true",
         help="Xóa thời gian chờ 'Nghỉ lấy nhịp' và đưa khối lượng về lại 100%% chuẩn",
     )
+    parser.add_argument(
+        "--discover",
+        nargs="?",
+        const="",
+        metavar="TỪ_KHÓA",
+        help="Tra cứu danh sách mã TradFi / Hàng hóa / Crypto đang có trên Binance (vd: --discover hoặc --discover tradfi)",
+    )
     args = parser.parse_args()
+
+    if args.discover is not None:
+        cfg = MultiBotV3Config.from_env(require_credentials=False)
+        discover_binance_futures_assets(cfg, args.discover)
+        return
 
     cfg = MultiBotV3Config.from_env()
     logger = setup_logging(Path(__file__).resolve().parent / "bot.log")

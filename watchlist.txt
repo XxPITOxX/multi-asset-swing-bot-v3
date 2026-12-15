@@ -1,0 +1,28 @@
+# ==============================================================================
+# DANH SÁCH TÀI SẢN GIAO DỊCH (CHỈ CẦN CHỈNH SỬA DUY NHẤT FILE NÀY!)
+#
+# Cách sử dụng cực nhanh:
+# 1. Chỉ cần gõ tên mã ngắn gọn (vd: BTC, XAU, NVDA, AAPL, GOOGL...).
+#    Bot và công cụ Backtest sẽ tự động chuẩn hóa sang chuẩn Binance (MÃ/USDT:USDT).
+# 2. Muốn TẠM TẮT mã nào: Thêm dấu # ở đầu dòng (ví dụ: # SOL).
+# 3. Muốn THÊM mã mới: Gõ thêm tên mã trên một dòng mới (dùng lệnh
+#    `python bot.py --discover` để tra cứu nhanh tên mã chính xác trên Binance).
+# ==============================================================================
+
+# --- Crypto Core ---
+BTC
+ETH
+# SOL   # Đã loại khỏi rổ giao dịch theo yêu cầu
+
+# --- Hàng hóa / Kim loại quý (Commodities) ---
+XAU
+
+# --- Cổ phiếu Mỹ & ETF (TradFi Perpetuals) ---
+NVDA
+SPY
+QQQ
+TSLA
+MU
+ANT
+SNDK
+SPCX
