@@ -35,4 +35,10 @@ Phiên bản **v3** độc lập hoàn toàn với bản **v2**, giữ trọn tr
 
 # Reset thủ công trạng thái Nghỉ lấy nhịp (nếu cần khi test)
 .\.venv\Scripts\python.exe bot.py --reset-streak
+
+# Chạy Backtest 90 ngày trên dữ liệu Binance Mainnet + 10,000 kịch bản Monte Carlo (so sánh v2 vs v3)
+.\.venv\Scripts\python.exe backtest_montecarlo.py --days 90 --capital 500
+
+# Thử nghiệm với mức vốn và mức % rủi ro mỗi lệnh khác nhau (đọc từ cache chỉ mất ~7 giây)
+.\.venv\Scripts\python.exe backtest_montecarlo.py --days 90 --capital 200 --risk-pct 0.008
 ```

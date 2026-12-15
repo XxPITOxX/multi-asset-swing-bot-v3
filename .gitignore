@@ -6,3 +6,6 @@ logs/
 *.log
 portfolio_state.json
 HANDOFF.md
+backtest_cache/
+backtest_results*.json
+
