@@ -78,6 +78,7 @@ def compute_vol_scale_factor(
 def classify_market_regime(
     htf_bias: str,
     h: pd.Series,
+    ltf_chop: float,
     cb_tripped: bool,
     cfg: MultiBotV3Config,
 ) -> str:
@@ -85,9 +86,9 @@ def classify_market_regime(
     [Nâng cấp 2 - Market Regime Filter]:
     Phân loại thị trường thành 4 trạng thái rõ ràng để tránh bị "tát hai đầu" (whipsaw) khi đi ngang:
     - HIGH_VOL_SHOCK : Biến động cực đoan / Bão tin tức -> Ngắt mạch đứng ngoài 100%.
-    - SIDEWAYS       : Đi ngang nhiễu (CHOP cao hoặc ADX yếu & EMA phẳng) -> Đứng ngoài 100%.
-    - TRANSITION     : Chuyển pha / Sóng nhẹ -> CẤM đánh EMA Crossover, chỉ cho phép Pullback chuẩn.
-    - TRENDING       : Xu hướng rõ (ADX >= 20 & CHOP thấp) -> Cho phép hoạt động đầy đủ.
+    - SIDEWAYS       : Đi ngang nhiễu (CHOP 1H/15m cao hoặc ADX yếu & EMA phẳng) -> Đứng ngoài 100%.
+    - TRANSITION     : Chuyển pha / Tích lũy P/B -> CẤM đánh EMA Crossover, chỉ cho phép Pullback chuẩn.
+    - TRENDING       : Xu hướng rõ (ADX >= 22 & CHOP thấp) -> Mở khóa khả năng dùng Slot thứ 3 khi Score >= 84.
     """
     if cb_tripped:
         return "HIGH_VOL_SHOCK"
@@ -102,9 +103,9 @@ def classify_market_regime(
     htf_chop = float(h["chop"]) if pd.notna(h["chop"]) else 50.0
     ema_gap_pct = abs(float(h["ema20"] - h["ema50"])) / max(float(h["ema50"]), 1e-10)
 
-    if htf_chop > cfg.regime_max_chop_sideways:
+    if htf_chop > cfg.regime_max_chop_sideways or ltf_chop > cfg.regime_max_chop_ltf:
         return "SIDEWAYS"
-    if htf_adx < cfg.regime_min_adx_transition and ema_gap_pct < 0.0035:
+    if htf_adx < cfg.regime_min_adx_transition:
         return "SIDEWAYS"
     if htf_adx >= cfg.regime_min_adx_trend and htf_chop <= cfg.regime_max_chop_trend:
         return "TRENDING"
@@ -377,9 +378,23 @@ def evaluate_asset_strategy(
     candle_age_minutes = (now_utc - last_closed_dt).total_seconds() / 60.0
     market_paused = (recent_3_vol <= 0) or (candle_age_minutes > 60.0)
 
-    # Chốt 1: Xu hướng khung lớn 1H
+    # Chốt 1: Xu hướng khung lớn 1H (đồng thuận cấu trúc vĩ mô EMA200 + hướng DI + độ dốc EMA50)
+    h_slope_ref = df_htf.iloc[-5] if len(df_htf) >= 6 else h_prev
     htf_bull = (h["close"] > h["ema50"]) and (h["ema20"] >= h["ema50"] * 0.998)
     htf_bear = (h["close"] < h["ema50"]) and (h["ema20"] <= h["ema50"] * 1.002)
+    if cfg.require_htf_macro_alignment:
+        htf_bull = (
+            htf_bull
+            and (h["close"] > h["ema200"])
+            and (h["plus_di"] > h["minus_di"])
+            and (h["ema50"] >= h_slope_ref["ema50"])
+        )
+        htf_bear = (
+            htf_bear
+            and (h["close"] < h["ema200"])
+            and (h["minus_di"] > h["plus_di"])
+            and (h["ema50"] <= h_slope_ref["ema50"])
+        )
     if htf_bull and not htf_bear:
         htf_bias = "BULLISH"
     elif htf_bear and not htf_bull:
@@ -414,10 +429,11 @@ def evaluate_asset_strategy(
             cb_reasons.append(f"ATR/Giá {atr_pct*100:.2f}%")
 
     cb_tripped = len(cb_reasons) > 0
+    ltf_chop_val = round(float(c["chop"]), 1) if pd.notna(c["chop"]) else 50.0
     market_regime = (
         "PAUSED"
         if market_paused
-        else classify_market_regime(htf_bias, h, cb_tripped, cfg)
+        else classify_market_regime(htf_bias, h, ltf_chop_val, cb_tripped, cfg)
     )
 
     htf_adx_val = round(float(h["adx"]), 1) if pd.notna(h["adx"]) else 0.0
@@ -536,7 +552,7 @@ def evaluate_asset_strategy(
         and (c["close"] > c["open"])
     )
     macd_bull_ok = (c["macd_hist"] > 0) or (c["macd_hist"] > prev["macd_hist"])
-    rsi_bull_ok = 44.0 <= c["rsi"] <= 68.0
+    rsi_bull_ok = 44.0 <= c["rsi"] <= 66.0
 
     if htf_bias == "BULLISH" and rsi_bull_ok and macd_bull_ok and (ema_bull_cross or ema_bull_pullback):
         sl, tp1, tp2, sl_p, tp1_p, tp2_p = calculate_sl_tp_levels("LONG", entry_ref, atr_val, cfg)
@@ -633,7 +649,7 @@ def evaluate_asset_strategy(
         and (c["close"] < c["open"])
     )
     macd_bear_ok = (c["macd_hist"] < 0) or (c["macd_hist"] < prev["macd_hist"])
-    rsi_bear_ok = 32.0 <= c["rsi"] <= 56.0
+    rsi_bear_ok = 34.0 <= c["rsi"] <= 56.0
 
     if htf_bias == "BEARISH" and rsi_bear_ok and macd_bear_ok and (ema_bear_cross or ema_bear_pullback):
         sl, tp1, tp2, sl_p, tp1_p, tp2_p = calculate_sl_tp_levels("SHORT", entry_ref, atr_val, cfg)

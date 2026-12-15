@@ -286,6 +286,7 @@ class PreparedSymbolArrays:
         self.rsi = ltf["rsi"].to_numpy(dtype=float)
         self.atr = ltf["atr"].to_numpy(dtype=float)
         self.macd_hist = ltf["macd_hist"].to_numpy(dtype=float)
+        self.ltf_chop = np.nan_to_num(ltf["chop"].to_numpy(dtype=float), nan=50.0)
         self.vol_ratio = np.nan_to_num(ltf["vol_ratio"].to_numpy(dtype=float), nan=1.0)
         self.ewma_vol_ratio = np.nan_to_num(ltf["ewma_vol_ratio"].to_numpy(dtype=float), nan=1.0)
         self.atr_spike_ratio = np.nan_to_num(ltf["atr_spike_ratio"].to_numpy(dtype=float), nan=1.0)
@@ -297,7 +298,10 @@ class PreparedSymbolArrays:
         self.h_close = htf["close"].to_numpy(dtype=float)
         self.h_ema20 = htf["ema20"].to_numpy(dtype=float)
         self.h_ema50 = htf["ema50"].to_numpy(dtype=float)
+        self.h_ema200 = htf["ema200"].to_numpy(dtype=float)
         self.h_adx = np.nan_to_num(htf["adx"].to_numpy(dtype=float), nan=20.0)
+        self.h_plus_di = np.nan_to_num(htf["plus_di"].to_numpy(dtype=float), nan=20.0)
+        self.h_minus_di = np.nan_to_num(htf["minus_di"].to_numpy(dtype=float), nan=20.0)
         self.h_chop = np.nan_to_num(htf["chop"].to_numpy(dtype=float), nan=50.0)
         self.h_ewma_vol_ratio = np.nan_to_num(htf["ewma_vol_ratio"].to_numpy(dtype=float), nan=1.0)
 
@@ -372,10 +376,25 @@ def evaluate_bar_signal(
     h_close = prep.h_close[h_idx]
     h_ema20 = prep.h_ema20[h_idx]
     h_ema50 = prep.h_ema50[h_idx]
+    h_ema200 = prep.h_ema200[h_idx]
     h_ema20_prev = prep.h_ema20[h_idx - 1]
+    h_slope_idx = max(0, h_idx - 3)
 
     htf_bull = (h_close > h_ema50) and (h_ema20 >= h_ema50 * 0.998)
     htf_bear = (h_close < h_ema50) and (h_ema20 <= h_ema50 * 1.002)
+    if version == "v3" and cfg.require_htf_macro_alignment:
+        htf_bull = (
+            htf_bull
+            and (h_close > h_ema200)
+            and (prep.h_plus_di[h_idx] > prep.h_minus_di[h_idx])
+            and (h_ema50 >= prep.h_ema50[h_slope_idx])
+        )
+        htf_bear = (
+            htf_bear
+            and (h_close < h_ema200)
+            and (prep.h_minus_di[h_idx] > prep.h_plus_di[h_idx])
+            and (h_ema50 <= prep.h_ema50[h_slope_idx])
+        )
     if htf_bull and not htf_bear:
         htf_bias = "BULLISH"
     elif htf_bear and not htf_bull:
@@ -407,8 +426,12 @@ def evaluate_bar_signal(
     if version == "v3" and cfg.enable_regime_filter:
         h_adx = float(prep.h_adx[h_idx])
         h_chop = float(prep.h_chop[h_idx])
-        ema_gap_pct = abs(h_ema20 - h_ema50) / max(h_ema50, 1e-10)
-        if h_chop > cfg.regime_max_chop_sideways or (h_adx < cfg.regime_min_adx_transition and ema_gap_pct < 0.0035):
+        ltf_chop = float(prep.ltf_chop[i])
+        if (
+            h_chop > cfg.regime_max_chop_sideways
+            or ltf_chop > cfg.regime_max_chop_ltf
+            or h_adx < cfg.regime_min_adx_transition
+        ):
             return None  # SIDEWAYS -> Đứng ngoài tránh nhiễu whipsaw
         if h_adx >= cfg.regime_min_adx_trend and h_chop <= cfg.regime_max_chop_trend:
             market_regime = "TRENDING"
@@ -442,7 +465,8 @@ def evaluate_bar_signal(
             and (c_close > c_open)
         )
         macd_ok = (c_macd > 0) or (c_macd > p_macd)
-        rsi_ok = 44.0 <= c_rsi <= 68.0
+        rsi_hi = 66.0 if version == "v3" else 68.0
+        rsi_ok = 44.0 <= c_rsi <= rsi_hi
         if rsi_ok and macd_ok and (ema_cross or ema_pull):
             side = "LONG"
             is_crossover = ema_cross
@@ -455,7 +479,8 @@ def evaluate_bar_signal(
             and (c_close < c_open)
         )
         macd_ok = (c_macd < 0) or (c_macd < p_macd)
-        rsi_ok = 32.0 <= c_rsi <= 56.0
+        rsi_lo = 34.0 if version == "v3" else 32.0
+        rsi_ok = rsi_lo <= c_rsi <= 56.0
         if rsi_ok and macd_ok and (ema_cross or ema_pull):
             side = "SHORT"
             is_crossover = ema_cross
@@ -618,6 +643,7 @@ def evaluate_bar_signal(
         "symbol": prep.symbol,
         "side": side,
         "score": round(min(100.0, score), 1),
+        "market_regime": market_regime,
         "entry_price": c_close,
         "sl_price": sl_price,
         "tp1_price": tp1_price,
@@ -658,12 +684,14 @@ def run_portfolio_backtest(
     max_drawdown_pct = 0.0
     equity_curve: list[float] = []
 
-    # Bộ đếm 'Nghỉ lấy nhịp' cho v3
+    # Bộ đếm 'Nghỉ lấy nhịp' & Cooldown riêng cho mã vừa dính SL ở v3
     consec_losses = 0
     loss_timestamps_ms: list[int] = []
     cooldown_until_ms = 0
     in_recovery_mode = False
+    symbol_sl_cooldown_until_ms: dict[str, int] = {}
     streak_pauses_triggered = 0
+    third_slot_activations = 0
 
     cost_rate = fee_pct + slippage_pct
 
@@ -772,13 +800,17 @@ def run_portfolio_backtest(
                     cooldown_until_ms = 0
                     in_recovery_mode = False
                 elif net_pnl < 0:
+                    if cfg.symbol_sl_cooldown_minutes > 0:
+                        symbol_sl_cooldown_until_ms[sym] = (
+                            now_close_ms + cfg.symbol_sl_cooldown_minutes * 60_000
+                        )
                     consec_losses += 1
                     loss_timestamps_ms.append(now_close_ms)
                     if consec_losses >= cfg.streak_loss_trigger and len(loss_timestamps_ms) >= cfg.streak_loss_trigger:
                         mult = 2.0 if consec_losses >= (cfg.streak_loss_trigger + 1) else 1.0
                         pause_ms = int(cfg.streak_cooldown_minutes * 60_000 * mult)
                         cooldown_until_ms = max(cooldown_until_ms, now_close_ms + pause_ms)
-                        in_recovery_mode = True
+                        in_recovery_mode = cfg.streak_recovery_size_factor < 0.999
                         streak_pauses_triggered += 1
 
         # 2. Tính tổng Equity (gồm cả PnL chưa chốt ở râu nến xấu nhất & giá đóng nến) để đo chuẩn Max Drawdown
@@ -819,6 +851,8 @@ def run_portfolio_backtest(
         for sym, prep in prepared_map.items():
             if sym in open_positions:
                 continue
+            if version == "v3" and now_close_ms < symbol_sl_cooldown_until_ms.get(sym, 0):
+                continue
             idx = prep.ts_to_idx.get(ts)
             if idx is None:
                 continue
@@ -832,8 +866,20 @@ def run_portfolio_backtest(
         candidates.sort(key=lambda x: x["score"], reverse=True)
 
         for cand in candidates:
-            if len(open_positions) >= cfg.max_concurrent_positions:
+            cur_open = len(open_positions)
+            if cur_open >= cfg.max_concurrent_positions:
                 break
+
+            # [Riêng v3] Cơ chế 2+1 Slot: Slot thứ 3 chỉ mở khi Regime = TRENDING & Score >= third_slot_min_score
+            if (
+                version == "v3"
+                and cur_open >= cfg.base_concurrent_positions
+                and not (
+                    cand.get("market_regime") == "TRENDING"
+                    and float(cand["score"]) >= cfg.third_slot_min_score
+                )
+            ):
+                continue
 
             sym = cand["symbol"]
             meta = prepared_map[sym].meta
@@ -893,6 +939,9 @@ def run_portfolio_backtest(
                 tp1_qty = 0.0
                 tp2_qty = total_qty
 
+            if version == "v3" and len(open_positions) == cfg.base_concurrent_positions:
+                third_slot_activations += 1
+
             open_positions[sym] = SimPosition(
                 symbol=sym,
                 side=cand["side"],
@@ -946,6 +995,7 @@ def run_portfolio_backtest(
         "max_hist_loss_streak": max_hist_loss_streak,
         "avg_hold_hours": round(avg_hold_h, 1),
         "streak_pauses_triggered": streak_pauses_triggered,
+        "third_slot_activations": third_slot_activations,
         "trades": closed_trades,
     }
 
@@ -1054,8 +1104,9 @@ def print_comparison_report(
     )
     print("=" * 106)
     print(
-        f"• Cấu hình v3: Đòn bẩy x{cfg.leverage} | Tối đa {cfg.max_concurrent_positions} slots | "
-        f"Risk/Trade = {cfg.risk_per_trade_pct*100:.2f}% ví | EWMA Vol-Scale + Lọc SIDEWAYS + Volume Profile + Nghỉ lấy nhịp"
+        f"• Cấu hình v3: Đòn bẩy x{cfg.leverage} | Cơ chế {cfg.base_concurrent_positions}+1 Slots "
+        f"(Slot 3 khi TRENDING & Score>={cfg.third_slot_min_score:.0f}) | "
+        f"Đánh đều tay {cfg.risk_per_trade_pct*100:.2f}% ví/lệnh + EWMA Vol-Scale + Lọc 1H EMA200/Regime + VP + Nghỉ lấy nhịp"
     )
     print("• Chi phí mô phỏng: Đã trừ phí Taker 2 chiều (0.05%/chiều) + Trượt giá (0.02%/chiều) + Nhiễu Monte Carlo")
     print("-" * 106)

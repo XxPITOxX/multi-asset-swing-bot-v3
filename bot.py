@@ -94,8 +94,12 @@ def print_portfolio_status(
         f"• Quản trị Vốn v3 : Ngân sách = {budget['effective_budget_usdt']:.2f} USDT ({cap_note}) | "
         f"Đòn bẩy: x{cfg.leverage} ({cfg.margin_mode.upper()}) | Dự phòng 20%: {budget['reserve_usdt']:.2f} USDT"
     )
+    print(
+        f"• Cơ chế Slot 2+1 : Mặc định tối đa {cfg.base_concurrent_positions} lệnh | "
+        f"Mở Slot #{cfg.max_concurrent_positions} KHI VÀ CHỈ KHI Regime = TRENDING & Score >= {cfg.third_slot_min_score:.0f}/100"
+    )
     risk_mode_str = (
-        f"1% Risk Rule ({cfg.risk_per_trade_pct*100:.2f}% ví = tối đa ~{budget['max_risk_per_trade_usdt']:.2f} USDT lỗ/lệnh) + EWMA Vol-Scaling"
+        f"Patrick Nill Đều Tay ({cfg.risk_per_trade_pct*100:.2f}% ví = tối đa ~{budget['max_risk_per_trade_usdt']:.2f} USDT lỗ/lệnh) + EWMA Vol-Scaling"
         if cfg.enable_risk_based_sizing
         else "Chia đều theo trần Slot + EWMA Vol-Scaling"
     )
@@ -253,7 +257,8 @@ def run_portfolio_loop(
     logger.info(
         f"Khởi động Multi-Asset Swing Bot v3 (Quant & PBD) [{env_label}] | "
         f"Theo dõi {len(client.valid_watchlist)} tài sản: {', '.join(s.split('/')[0] for s in client.valid_watchlist)} | "
-        f"Tối đa {cfg.max_concurrent_positions} lệnh x{cfg.leverage} | Risk/Trade={cfg.risk_per_trade_pct*100:.2f}%"
+        f"Slot {cfg.base_concurrent_positions}+1 (Slot 3: TRENDING & Score>={cfg.third_slot_min_score:.0f}) x{cfg.leverage} | "
+        f"Risk/Trade={cfg.risk_per_trade_pct*100:.2f}%"
     )
     if init_info["skipped_symbols"]:
         skipped_msg = ", ".join(f"{s} ({r})" for s, r in init_info["skipped_symbols"])
@@ -322,12 +327,14 @@ def run_portfolio_loop(
                 plans = scan_all_watchlist(client, cfg, logger)
 
                 now_ts = time.time()
+                sym_sl_cd = streak.get("symbol_sl_cooldowns") or {}
                 candidates = [
                     p
                     for p in plans
                     if p.action in ("LONG", "SHORT")
                     and p.symbol not in active_positions
                     and now_ts >= symbol_cooldown_until.get(p.symbol, 0.0)
+                    and now_ts >= float(sym_sl_cd.get(p.symbol, 0.0))
                     and not (
                         p.asset_group == "TRADFI"
                         and now_ts < tradfi_agreement_cooldown_until
@@ -336,8 +343,16 @@ def run_portfolio_loop(
 
                 opened_this_round = 0
                 for cand in candidates:
-                    if opened_this_round >= slots_left:
+                    cur_open_count = len(active_positions)
+                    if cur_open_count >= cfg.max_concurrent_positions:
                         break
+
+                    # Quy tắc 2+1 Slot: Khi đã mở đủ 2 slot cơ bản, Slot thứ 3 chỉ mở khi TRENDING + Score >= third_slot_min_score
+                    if cur_open_count >= cfg.base_concurrent_positions and not (
+                        cand.market_regime == "TRENDING"
+                        and cand.score >= cfg.third_slot_min_score
+                    ):
+                        continue
 
                     if budget["safe_slot_margin_usdt"] <= 0:
                         logger.warning(

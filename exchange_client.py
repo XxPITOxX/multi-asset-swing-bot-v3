@@ -14,6 +14,7 @@ DEFAULT_STREAK_GUARD = {
     "loss_timestamps": [],
     "cooldown_until_ts": 0.0,
     "in_recovery_mode": False,
+    "symbol_sl_cooldowns": {},
     "last_outcome": None,
     "total_tracked_wins": 0,
     "total_tracked_losses": 0,
@@ -702,10 +703,15 @@ class MultiAssetFuturesClientV3:
         return "NEUTRAL", 0.0
 
     def record_trade_outcome(
-        self, streak_guard: dict, outcome: str, now_ts: Optional[float] = None
+        self,
+        streak_guard: dict,
+        outcome: str,
+        symbol: Optional[str] = None,
+        now_ts: Optional[float] = None,
     ) -> Optional[str]:
         """
-        Cập nhật bộ đếm chuỗi thắng/thua trong cửa sổ 24h và kích hoạt chế độ 'Nghỉ lấy nhịp' khi cần.
+        Cập nhật bộ đếm chuỗi thắng/thua trong cửa sổ 24h, cooldown riêng cho mã vừa dính SL,
+        và kích hoạt chế độ 'Nghỉ lấy nhịp' (tạm nghỉ thời gian, giữ đều 100% size chuẩn Patrick Nill).
         """
         ts = float(now_ts if now_ts is not None else time.time())
         cutoff_24h = ts - 86400.0
@@ -713,6 +719,12 @@ class MultiAssetFuturesClientV3:
             float(t) for t in streak_guard.get("loss_timestamps", []) if float(t) >= cutoff_24h
         ]
         streak_guard["loss_timestamps"] = loss_ts_list
+        sym_cd = {
+            str(k): float(v)
+            for k, v in (streak_guard.get("symbol_sl_cooldowns") or {}).items()
+            if float(v) > ts
+        }
+        streak_guard["symbol_sl_cooldowns"] = sym_cd
 
         if outcome == "WIN":
             was_recovering = bool(streak_guard.get("in_recovery_mode", False)) or (
@@ -725,10 +737,14 @@ class MultiAssetFuturesClientV3:
             streak_guard["last_outcome"] = "WIN"
             streak_guard["total_tracked_wins"] = int(streak_guard.get("total_tracked_wins", 0)) + 1
             if was_recovering:
-                return "[NGHỈ LẤY NHỊP -> HOÀN TẤT] Đã có lệnh chốt lời! Khôi phục 100% khối lượng giao dịch chuẩn."
+                return "[NGHỈ LẤY NHỊP -> RESET] Đã có lệnh chốt lời! Bộ đếm chuỗi thua về 0."
             return None
 
         if outcome == "LOSS":
+            if symbol and self.cfg.symbol_sl_cooldown_minutes > 0:
+                sym_cd[symbol] = ts + self.cfg.symbol_sl_cooldown_minutes * 60.0
+                streak_guard["symbol_sl_cooldowns"] = sym_cd
+
             consec = int(streak_guard.get("consecutive_losses", 0)) + 1
             loss_ts_list.append(ts)
             streak_guard["consecutive_losses"] = consec
@@ -743,13 +759,22 @@ class MultiAssetFuturesClientV3:
                     float(streak_guard.get("cooldown_until_ts", 0.0)),
                     ts + pause_min * 60.0,
                 )
-                streak_guard["in_recovery_mode"] = True
+                streak_guard["in_recovery_mode"] = self.cfg.streak_recovery_size_factor < 0.999
+                size_msg = (
+                    f" và đánh {self.cfg.streak_recovery_size_factor*100:.0f}% size khi quay lại"
+                    if self.cfg.streak_recovery_size_factor < 0.999
+                    else " (giữ nguyên khối lượng đều tay chuẩn Patrick Nill khi quay lại)"
+                )
                 return (
                     f"[KÍCH HOẠT NGHỈ LẤY NHỊP] Ghi nhận {consec} lệnh cắt lỗ liên tiếp trong 24h -> "
-                    f"Tạm dừng mở lệnh mới {pause_min} phút và giảm khối lượng lệnh kế tiếp về "
-                    f"{self.cfg.streak_recovery_size_factor*100:.0f}% cho tới khi có lệnh thắng!"
+                    f"Tạm dừng mở lệnh mới {pause_min} phút{size_msg}!"
                 )
-            return f"[GHI NHẬN SL] Chuỗi cắt lỗ hiện tại: {consec}/{self.cfg.streak_loss_trigger} lệnh."
+            return (
+                f"[GHI NHẬN SL] Chuỗi cắt lỗ hiện tại: {consec}/{self.cfg.streak_loss_trigger} lệnh "
+                f"(Tạm khóa vào lại mã {symbol} trong {self.cfg.symbol_sl_cooldown_minutes} phút)."
+                if symbol and self.cfg.symbol_sl_cooldown_minutes > 0
+                else f"[GHI NHẬN SL] Chuỗi cắt lỗ hiện tại: {consec}/{self.cfg.streak_loss_trigger} lệnh."
+            )
 
         return None
 
@@ -760,9 +785,14 @@ class MultiAssetFuturesClientV3:
 
         cutoff_24h = ts - 86400.0
         losses_24h = [float(t) for t in sg.get("loss_timestamps", []) if float(t) >= cutoff_24h]
+        sym_cd = {
+            str(k): float(v)
+            for k, v in (sg.get("symbol_sl_cooldowns") or {}).items()
+            if float(v) > ts
+        }
         consec = int(sg.get("consecutive_losses", 0))
         cooldown_until = float(sg.get("cooldown_until_ts", 0.0))
-        in_recovery = bool(sg.get("in_recovery_mode", False))
+        in_recovery = bool(sg.get("in_recovery_mode", False)) and (self.cfg.streak_recovery_size_factor < 0.999)
 
         if not self.cfg.enable_streak_guard:
             return {
@@ -772,6 +802,7 @@ class MultiAssetFuturesClientV3:
                 "size_factor": 1.0,
                 "consecutive_losses": consec,
                 "losses_24h": len(losses_24h),
+                "symbol_sl_cooldowns": sym_cd,
                 "wins_total": int(sg.get("total_tracked_wins", 0)),
                 "losses_total": int(sg.get("total_tracked_losses", 0)),
                 "status_label": "TẮT (100% size)",
@@ -786,6 +817,7 @@ class MultiAssetFuturesClientV3:
                 "size_factor": 0.0,
                 "consecutive_losses": consec,
                 "losses_24h": len(losses_24h),
+                "symbol_sl_cooldowns": sym_cd,
                 "wins_total": int(sg.get("total_tracked_wins", 0)),
                 "losses_total": int(sg.get("total_tracked_losses", 0)),
                 "status_label": f"ĐANG NGHỈ LẤY NHỊP (còn {rem_min} phút | Chuỗi thua={consec})",
@@ -800,6 +832,7 @@ class MultiAssetFuturesClientV3:
                 "size_factor": fac,
                 "consecutive_losses": consec,
                 "losses_24h": len(losses_24h),
+                "symbol_sl_cooldowns": sym_cd,
                 "wins_total": int(sg.get("total_tracked_wins", 0)),
                 "losses_total": int(sg.get("total_tracked_losses", 0)),
                 "status_label": f"VÀO LẠI NHỊP THẬN TRỌNG ({fac*100:.0f}% size | Chờ 1 lệnh thắng để reset)",
@@ -812,9 +845,10 @@ class MultiAssetFuturesClientV3:
             "size_factor": 1.0,
             "consecutive_losses": consec,
             "losses_24h": len(losses_24h),
+            "symbol_sl_cooldowns": sym_cd,
             "wins_total": int(sg.get("total_tracked_wins", 0)),
             "losses_total": int(sg.get("total_tracked_losses", 0)),
-            "status_label": f"ỔN ĐỊNH (100% size | Chuỗi thua={consec}/{self.cfg.streak_loss_trigger})",
+            "status_label": f"ỔN ĐỊNH - ĐÁNH ĐỀU TAY 100% (Chuỗi thua={consec}/{self.cfg.streak_loss_trigger})",
         }
 
     def cleanup_closed_symbols_orders(
@@ -841,7 +875,7 @@ class MultiAssetFuturesClientV3:
                 if track_outcomes:
                     outcome, pnl_val = self._detect_closed_trade_outcome(sym, sym_state)
                     pnl_note = f" (PnL={pnl_val:+.2f}$)" if abs(pnl_val) > 1e-6 else ""
-                    streak_msg = self.record_trade_outcome(streak_guard, outcome)
+                    streak_msg = self.record_trade_outcome(streak_guard, outcome, symbol=sym)
                     streak_events.append(f"[{sym}] Vị thế đã đóng -> Kết quả: {outcome}{pnl_note}")
                     if streak_msg:
                         streak_events.append(streak_msg)
