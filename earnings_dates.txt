@@ -1,0 +1,8 @@
+# ==============================================================================
+# NGÀY BÁO CÁO THU NHẬP ĐÃ XÁC NHẬN (không bắt buộc)
+#
+# Bot tự lấy lịch sử báo cáo từ SEC và tự ước tính kỳ kế tiếp. Nếu bạn biết ngày chính xác, ghi vào đây
+# (giờ New York) để bot chỉ chặn sát ngày đó thay vì chặn cả khoảng ước tính rộng.
+#
+# Cú pháp: MÃ YYYY-MM-DD      ví dụ:  NVDA 2027-02-24
+# ==============================================================================

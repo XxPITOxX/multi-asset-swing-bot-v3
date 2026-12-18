@@ -5,6 +5,9 @@ __pycache__/
 logs/
 *.log
 portfolio_state.json
+portfolio_state.*
+earnings_cache.*
+.pytest_cache/
 HANDOFF.md
 backtest_cache/
 backtest_results*.json

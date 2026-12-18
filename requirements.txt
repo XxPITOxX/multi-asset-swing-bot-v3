@@ -1,4 +1,7 @@
-ccxt>=4.5.6
-pandas>=2.0.0
-numpy>=1.24.0
-python-dotenv>=1.0.0
+# Phiên bản đã được kiểm thử (Python 3.11). Nâng cấp thư viện thì chạy lại `pytest` trước khi dùng.
+ccxt==4.5.97
+pandas==3.1.2
+numpy==2.4.6
+python-dotenv==1.2.4
+requests==2.34.2
+tzdata==2026.6

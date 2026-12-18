@@ -1,7 +1,23 @@
-from dataclasses import dataclass
+"""
+Bộ não tín hiệu DUY NHẤT của Bot v3.
+
+`decide_signal()` được dùng chung bởi cả bot chạy thật (`evaluate_asset_strategy`) lẫn backtest
+(`backtest_montecarlo.evaluate_bar_signal`). Muốn đổi luật vào lệnh thì chỉ sửa ở đây: live và backtest
+không bao giờ được chấm điểm khác nhau.
+"""
+from dataclasses import dataclass, field
+from typing import Optional
+
+import numpy as np
 import pandas as pd
+
 from config import MultiBotV3Config, classify_asset_category
-from indicators import compute_volume_profile, enrich_indicators
+from indicators import compute_volume_profile_arrays, enrich_indicators
+
+
+# Số nến tối thiểu trước khi được phép ra tín hiệu (áp dụng như nhau cho live và backtest)
+MIN_LTF_BARS = 55
+MIN_HTF_BARS = 25
 
 
 @dataclass
@@ -86,164 +102,6 @@ def compute_vol_scale_factor(
     return round(clamped, 3), round(vol_heat, 2)
 
 
-def classify_market_regime(
-    htf_bias: str,
-    h: pd.Series,
-    ltf_chop: float,
-    cb_tripped: bool,
-    cfg: MultiBotV3Config,
-) -> str:
-    """
-    [Nâng cấp 2 - Market Regime Filter]:
-    Phân loại thị trường thành 4 trạng thái rõ ràng để tránh bị "tát hai đầu" (whipsaw) khi đi ngang:
-    - HIGH_VOL_SHOCK : Biến động cực đoan / Bão tin tức -> Ngắt mạch đứng ngoài 100%.
-    - SIDEWAYS       : Đi ngang nhiễu (CHOP 1H/15m cao hoặc ADX yếu & EMA phẳng) -> Đứng ngoài 100%.
-    - TRANSITION     : Chuyển pha / Tích lũy P/B -> CẤM đánh EMA Crossover, chỉ cho phép Pullback chuẩn.
-    - TRENDING       : Xu hướng rõ (ADX >= 22 & CHOP thấp) -> Mở khóa khả năng dùng Slot thứ 3 khi Score >= 84.
-    """
-    if cb_tripped:
-        return "HIGH_VOL_SHOCK"
-
-    if not cfg.enable_regime_filter:
-        return "TRENDING" if htf_bias != "NEUTRAL" else "SIDEWAYS"
-
-    if htf_bias == "NEUTRAL":
-        return "SIDEWAYS"
-
-    htf_adx = float(h["adx"]) if pd.notna(h["adx"]) else 20.0
-    htf_chop = float(h["chop"]) if pd.notna(h["chop"]) else 50.0
-    ema_gap_pct = abs(float(h["ema20"] - h["ema50"])) / max(float(h["ema50"]), 1e-10)
-
-    if htf_chop > cfg.regime_max_chop_sideways or ltf_chop > cfg.regime_max_chop_ltf:
-        return "SIDEWAYS"
-    if htf_adx < cfg.regime_min_adx_transition:
-        return "SIDEWAYS"
-    if htf_adx >= cfg.regime_min_adx_trend and htf_chop <= cfg.regime_max_chop_trend:
-        return "TRENDING"
-    return "TRANSITION"
-
-
-def evaluate_patrick_nill_structure(
-    side: str,
-    df_ltf: pd.DataFrame,
-    c: pd.Series,
-    entry_ref: float,
-    sl_price: float,
-    atr_val: float,
-    vp: dict,
-    cfg: MultiBotV3Config,
-) -> tuple[bool, str, float, bool]:
-    """
-    [Nâng cấp 3 - Patrick Nill PBD & Rolling Volume Profile]:
-    Trả về `(allowed, reject_reason, vp_and_pbd_bonus, has_pbd_consolidation)`:
-    1. Chặn mua/bán đuổi ngay sau cây nến giật mạnh (Anti-Impulse Chasing).
-    2. Nhận diện cấu trúc P/B: Đã có nhịp đẩy trước đó và vừa nghỉ tích lũy biên hẹp trên nền EMA.
-    3. Kiểm tra Volume Profile (VAH / POC / VAL):
-       - Chặn LONG nếu ngay sát trên đầu (< 0.85R) là trần kháng cự VAH dày mà chưa breakout.
-       - Chặn SHORT nếu ngay sát dưới chân (< 0.85R) là sàn hỗ trợ VAL dày mà chưa breakdown.
-       - Cộng điểm thưởng cao nếu điểm vào tựa lưng vào VAL/POC hoặc Breakout-Retest mép VAH/VAL.
-    """
-    safe_atr = max(atr_val, 1e-10)
-    sl_dist = max(abs(entry_ref - sl_price), 1e-10)
-
-    # 1. Luật Anti-Impulse: Không bao giờ nhảy vào đuổi theo cú giật đầu tiên
-    if side == "LONG":
-        ema20_ext_atr = (float(c["close"]) - float(c["ema20"])) / safe_atr
-        ref_bar_idx = -5 if len(df_ltf) >= 5 else 0
-        bar3_move_atr = (float(c["close"]) - float(df_ltf.iloc[ref_bar_idx]["close"])) / safe_atr
-    else:
-        ema20_ext_atr = (float(c["ema20"]) - float(c["close"])) / safe_atr
-        ref_bar_idx = -5 if len(df_ltf) >= 5 else 0
-        bar3_move_atr = (float(df_ltf.iloc[ref_bar_idx]["close"]) - float(c["close"])) / safe_atr
-
-    if ema20_ext_atr > cfg.max_impulse_ext_atr:
-        return (
-            False,
-            f"Giá đang rướn quá xa EMA20 ({ema20_ext_atr:.2f} ATR > {cfg.max_impulse_ext_atr} ATR) -> Tránh mua/bán đuổi Impulse",
-            0.0,
-            False,
-        )
-    if bar3_move_atr > cfg.max_3bar_impulse_atr:
-        return (
-            False,
-            f"Vừa có cú giật Impulse 3 nến ({bar3_move_atr:.2f} ATR) -> Chờ tạo hộp tích lũy P/B mới vào",
-            0.0,
-            False,
-        )
-
-    # 2. Nhận diện nhịp tích lũy sau sóng đẩy (P-structure / B-structure)
-    has_pbd_consolidation = False
-    if len(df_ltf) >= 18:
-        impulse_slice = df_ltf.iloc[-17:-6]
-        consol_slice = df_ltf.iloc[-7:-2]
-        consol_span_atr = (float(consol_slice["high"].max()) - float(consol_slice["low"].min())) / safe_atr
-        if side == "LONG":
-            prior_push_atr = (float(impulse_slice["high"].max()) - float(impulse_slice["low"].min())) / safe_atr
-            held_structure = float(consol_slice["low"].min()) >= float(c["ema50"]) * 0.996
-            has_pbd_consolidation = (prior_push_atr >= 2.2) and (consol_span_atr <= 2.6) and held_structure
-        else:
-            prior_push_atr = (float(impulse_slice["high"].max()) - float(impulse_slice["low"].min())) / safe_atr
-            held_structure = float(consol_slice["high"].max()) <= float(c["ema50"]) * 1.004
-            has_pbd_consolidation = (prior_push_atr >= 2.2) and (consol_span_atr <= 2.6) and held_structure
-
-    # 3. Kiểm tra vị trí cấu trúc theo Rolling Volume Profile (POC / VAH / VAL)
-    if not cfg.enable_volume_profile or not vp.get("valid", False):
-        return True, "", 8.0, has_pbd_consolidation
-
-    poc = float(vp["poc"])
-    vah = float(vp["vah"])
-    val = float(vp["val"])
-    vp_bonus = 7.5
-
-    if side == "LONG":
-        # Chặn mua ngay sát dưới trần kháng cự VAH khi không còn đủ dư địa >= 0.85R
-        if entry_ref < vah:
-            room_to_vah_r = (vah - entry_ref) / sl_dist
-            bouncing_from_poc = abs(float(c["low"]) - poc) <= 0.45 * safe_atr and float(c["close"]) > poc
-            if room_to_vah_r < cfg.vp_min_room_to_boundary_r and not bouncing_from_poc:
-                return (
-                    False,
-                    f"Sát kháng cự tuần VAH ({vah:.2f}), dư địa lên VAH chỉ {room_to_vah_r:.2f}R (< {cfg.vp_min_room_to_boundary_r}R)",
-                    0.0,
-                    has_pbd_consolidation,
-                )
-
-        # Thưởng điểm hội tụ cấu trúc Volume Profile (Playbook Patrick Nill)
-        retest_above_vah = (entry_ref >= vah) and (float(c["low"]) <= vah + 0.55 * safe_atr)
-        bounce_near_val_or_poc = (
-            abs(float(c["low"]) - val) <= 0.60 * safe_atr
-            or abs(float(c["low"]) - poc) <= 0.45 * safe_atr
-        )
-        if retest_above_vah or bounce_near_val_or_poc:
-            vp_bonus = 13.0
-        elif val <= entry_ref <= poc:
-            vp_bonus = 10.5
-    else:
-        # Chặn bán khống ngay sát trên sàn hỗ trợ VAL khi không còn đủ dư địa >= 0.85R
-        if entry_ref > val:
-            room_to_val_r = (entry_ref - val) / sl_dist
-            rejecting_from_poc = abs(float(c["high"]) - poc) <= 0.45 * safe_atr and float(c["close"]) < poc
-            if room_to_val_r < cfg.vp_min_room_to_boundary_r and not rejecting_from_poc:
-                return (
-                    False,
-                    f"Sát hỗ trợ tuần VAL ({val:.2f}), dư địa xuống VAL chỉ {room_to_val_r:.2f}R (< {cfg.vp_min_room_to_boundary_r}R)",
-                    0.0,
-                    has_pbd_consolidation,
-                )
-
-        retest_below_val = (entry_ref <= val) and (float(c["high"]) >= val - 0.55 * safe_atr)
-        reject_near_vah_or_poc = (
-            abs(float(c["high"]) - vah) <= 0.60 * safe_atr
-            or abs(float(c["high"]) - poc) <= 0.45 * safe_atr
-        )
-        if retest_below_val or reject_near_vah_or_poc:
-            vp_bonus = 13.0
-        elif poc <= entry_ref <= vah:
-            vp_bonus = 10.5
-
-    return True, "", vp_bonus, has_pbd_consolidation
-
-
 def compute_dynamic_structure_bonus(
     ltf_ker: float, htf_ker: float, ltf_body_cleanliness: float
 ) -> float:
@@ -259,111 +117,324 @@ def compute_dynamic_structure_bonus(
     return round(min(10.0, max(2.0, 2.0 + ker_pts + clean_pts)), 2)
 
 
-def _compute_opportunity_score_v3(
-    side: str,
-    market_regime: str,
+def classify_market_regime(
+    htf_bias: str, htf_adx: float, htf_chop: float, ltf_chop: float, cb_tripped: bool, cfg: MultiBotV3Config
+) -> str:
+    """
+    [Nâng cấp 2 - Market Regime Filter]:
+    - HIGH_VOL_SHOCK : Biến động cực đoan -> đứng ngoài.
+    - SIDEWAYS       : Đi ngang nhiễu (CHOP cao hoặc ADX yếu) -> đứng ngoài.
+    - TRANSITION     : Chuyển pha -> CẤM EMA Crossover, chỉ cho phép Pullback.
+    - TRENDING       : Xu hướng rõ -> được dùng Slot thứ 3 khi đủ điểm.
+    """
+    if cb_tripped:
+        return "HIGH_VOL_SHOCK"
+    if not cfg.enable_regime_filter:
+        return "TRENDING" if htf_bias != "NEUTRAL" else "SIDEWAYS"
+    if htf_bias == "NEUTRAL":
+        return "SIDEWAYS"
+    if htf_chop > cfg.regime_max_chop_sideways or ltf_chop > cfg.regime_max_chop_ltf:
+        return "SIDEWAYS"
+    if htf_adx < cfg.regime_min_adx_transition:
+        return "SIDEWAYS"
+    if htf_adx >= cfg.regime_min_adx_trend and htf_chop <= cfg.regime_max_chop_trend:
+        return "TRENDING"
+    return "TRANSITION"
+
+
+class SymbolArrays:
+    """Mảng NumPy nhân quả của 1 mã. CHỈ được nạp nến ĐÃ ĐÓNG."""
+
+    def __init__(self, ltf_closed: pd.DataFrame, htf_closed: pd.DataFrame, ewma_lambda: float):
+        ltf = enrich_indicators(ltf_closed, ewma_lambda=ewma_lambda)
+        htf = enrich_indicators(htf_closed, ewma_lambda=ewma_lambda)
+
+        def col(df: pd.DataFrame, name: str, nan: Optional[float] = None) -> np.ndarray:
+            arr = df[name].to_numpy(dtype=float)
+            return arr if nan is None else np.nan_to_num(arr, nan=nan)
+
+        self.ltf_ts = ltf["timestamp"].to_numpy(dtype=np.int64)
+        for name in ("open", "high", "low", "close", "volume", "ema20", "ema50", "rsi", "atr", "macd_hist"):
+            setattr(self, name, col(ltf, name))
+        self.ltf_chop = col(ltf, "chop", 50.0)
+        self.ltf_ker = col(ltf, "ker", 0.25)
+        self.ltf_clean = col(ltf, "body_cleanliness", 0.45)
+        self.vol_ratio = col(ltf, "vol_ratio", 1.0)
+        self.ewma_vol_ratio = col(ltf, "ewma_vol_ratio", 1.0)
+        self.atr_spike_ratio = col(ltf, "atr_spike_ratio", 1.0)
+        self.atr_pct = col(ltf, "atr_pct", 0.0)
+        self.candle_range_pct = col(ltf, "candle_range_pct", 0.0)
+
+        self.htf_ts = htf["timestamp"].to_numpy(dtype=np.int64)
+        for name in ("close", "ema20", "ema50", "ema200", "rsi"):
+            setattr(self, f"h_{name}", col(htf, name))
+        self.h_adx = col(htf, "adx", 20.0)
+        self.h_plus_di = col(htf, "plus_di", 20.0)
+        self.h_minus_di = col(htf, "minus_di", 20.0)
+        self.h_chop = col(htf, "chop", 50.0)
+        self.h_ker = col(htf, "ker", 0.25)
+        self.h_ewma_vol_ratio = col(htf, "ewma_vol_ratio", 1.0)
+
+
+@dataclass
+class SignalDecision:
+    action: str = "HOLD"
+    score: float = 0.0
+    reason: str = ""
+    htf_bias: str = "NEUTRAL"
+    market_regime: str = "SIDEWAYS"
+    vol_scale_factor: float = 1.0
+    vol_heat: float = 1.0
+    structure_bonus: float = 2.0
+    sl_price: float = 0.0
+    tp1_price: float = 0.0
+    tp2_price: float = 0.0
+    sl_pct: float = 0.0
+    tp1_pct: float = 0.0
+    tp2_pct: float = 0.0
+    has_pbd: bool = False
+    cb_reasons: list = field(default_factory=list)
+
+
+def _htf_bias(a: SymbolArrays, h: int, cfg: MultiBotV3Config) -> str:
+    close, e20, e50 = a.h_close[h], a.h_ema20[h], a.h_ema50[h]
+    bull = close > e50 and e20 >= e50 * 0.998
+    bear = close < e50 and e20 <= e50 * 1.002
+    if cfg.require_htf_macro_alignment:
+        slope_ref = a.h_ema50[max(0, h - 2)]
+        bull = bull and close > a.h_ema200[h] and a.h_plus_di[h] > a.h_minus_di[h] and e50 >= slope_ref
+        bear = bear and close < a.h_ema200[h] and a.h_minus_di[h] > a.h_plus_di[h] and e50 <= slope_ref
+    if bull and not bear:
+        return "BULLISH"
+    if bear and not bull:
+        return "BEARISH"
+    return "NEUTRAL"
+
+
+def _circuit_breaker_reasons(a: SymbolArrays, i: int, price: float, cfg: MultiBotV3Config) -> list[str]:
+    if not cfg.enable_circuit_breaker:
+        return []
+    w = slice(max(0, i - 3), i + 1)
+    max_range = float(a.candle_range_pct[w].max())
+    w_high = max(float(a.high[w].max()), price)
+    w_low = min(float(a.low[w].min()), price)
+    swing = (w_high - w_low) / max(w_low, 1e-10)
+    reasons = []
+    if a.atr_spike_ratio[i] > cfg.cb_max_atr_spike_ratio:
+        reasons.append(f"ATR vọt {a.atr_spike_ratio[i]:.2f}x")
+    if max_range > cfg.cb_max_candle_range_pct:
+        reasons.append(f"Nến {cfg.timeframe} giật {max_range*100:.2f}%")
+    if swing > cfg.cb_max_1h_swing_pct:
+        reasons.append(f"Biên độ 4 nến {swing*100:.2f}%")
+    if a.atr_pct[i] > cfg.cb_max_atr_pct:
+        reasons.append(f"ATR/Giá {a.atr_pct[i]*100:.2f}%")
+    return reasons
+
+
+def _impulse_reject_reason(a: SymbolArrays, i: int, sign: int, price: float, cfg: MultiBotV3Config) -> str:
+    """
+    Luật Anti-Impulse: không đuổi theo cú giật đầu tiên. Xét CẢ giá đóng nến lẫn giá sắp vào lệnh,
+    nên nếu giá chạy xa trong lúc chờ quét thì kèo cũng bị loại.
+    """
+    atr = max(a.atr[i], 1e-10)
+    ref = sign * max(sign * a.close[i], sign * price)
+    ext = sign * (ref - a.ema20[i]) / atr
+    if ext > cfg.max_impulse_ext_atr:
+        return f"Giá rướn quá xa EMA20 ({ext:.2f} ATR > {cfg.max_impulse_ext_atr} ATR) -> Tránh mua/bán đuổi"
+    move3 = sign * (ref - a.close[max(0, i - 3)]) / atr
+    if move3 > cfg.max_3bar_impulse_atr:
+        return f"Vừa có cú giật 3 nến ({move3:.2f} ATR) -> Chờ tích lũy mới vào"
+    return ""
+
+
+def _has_push_then_base(a: SymbolArrays, i: int, sign: int) -> bool:
+    """Nhịp đẩy ĐÚNG HƯỚNG lệnh rồi nghỉ trong biên hẹp trên nền EMA50."""
+    if i < 17:
+        return False
+    atr = max(a.atr[i], 1e-10)
+    imp_h, imp_l = a.high[i - 15 : i - 4], a.low[i - 15 : i - 4]
+    con_h, con_l = float(a.high[i - 5 : i].max()), float(a.low[i - 5 : i].min())
+    push = (float(imp_h.max()) - float(imp_l.min())) / atr
+    directional = sign * (int(imp_h.argmax()) - int(imp_l.argmin())) > 0
+    held = con_l >= a.ema50[i] * 0.996 if sign > 0 else con_h <= a.ema50[i] * 1.004
+    return bool(push >= 2.2 and directional and (con_h - con_l) / atr <= 2.6 and held)
+
+
+def _volume_profile_check(
+    a: SymbolArrays, i: int, sign: int, price: float, sl_price: float, vp: dict, cfg: MultiBotV3Config
+) -> tuple[str, float]:
+    """Trả về `(lý_do_loại, điểm_thưởng)`. Chặn LONG sát dưới VAH / SHORT sát trên VAL khi chưa phá vỡ."""
+    if not cfg.enable_volume_profile or not vp.get("valid", False):
+        return "", 7.5
+    atr = max(a.atr[i], 1e-10)
+    sl_dist = max(abs(price - sl_price), 1e-10)
+    poc, vah, val = float(vp["poc"]), float(vp["vah"]), float(vp["val"])
+    ahead, behind = (vah, val) if sign > 0 else (val, vah)
+    ahead_name = "kháng cự VAH" if sign > 0 else "hỗ trợ VAL"
+    probe = a.low[i] if sign > 0 else a.high[i]
+    near_poc = abs(probe - poc) <= 0.45 * atr
+
+    room_r = sign * (ahead - price) / sl_dist
+    if room_r > 0 and room_r < cfg.vp_min_room_to_boundary_r and not (near_poc and sign * (a.close[i] - poc) > 0):
+        return (
+            f"Sát {ahead_name} tuần ({ahead:.2f}), dư địa chỉ {room_r:.2f}R (< {cfg.vp_min_room_to_boundary_r}R)",
+            0.0,
+        )
+    retest_edge = room_r <= 0 and sign * (probe - ahead) <= 0.55 * atr
+    if retest_edge or near_poc or abs(probe - behind) <= 0.60 * atr:
+        return "", 13.0
+    if sign * (price - behind) >= 0 and sign * (poc - price) >= 0:
+        return "", 10.5
+    return "", 7.5
+
+
+def _opportunity_score(
+    a: SymbolArrays,
+    i: int,
+    h: int,
+    sign: int,
+    regime: str,
     is_crossover: bool,
-    has_pbd_consolidation: bool,
+    has_pbd: bool,
     vp_bonus: float,
-    c: pd.Series,
-    prev: pd.Series,
-    h: pd.Series,
-    h_prev: pd.Series,
     structure_bonus: float,
     vol_heat: float,
 ) -> float:
     """
-    Thang điểm chất lượng tín hiệu v3 (0 - 100 điểm - 100% khách quan, không thiên vị tên mã):
-    1. Xu hướng HTF & Chế độ Thị trường (Regime + ADX) : 0 - 28đ
-    2. Điểm vào LTF, Thân nến & Cấu trúc tích lũy PBD  : 0 - 24đ
-    3. Vị trí hội tụ Volume Profile (VAH / POC / VAL)  : 0 - 13đ
-    4. Xung lực MACD & Dòng tiền Volume                : 0 - 15đ
-    5. Vị trí RSI & Độ êm biến động EWMA/ATR           : 0 - 10đ
-    6. Độ mượt đường đi giá động (Kaufman KER + Thân)  : 2 - 10đ
+    Thang điểm 0 - 100, không thiên vị tên mã:
+    1. Xu hướng HTF & Regime: 0-28 | 2. Điểm vào & thân nến: 0-24 | 3. Volume Profile: 0-13
+    4. MACD & Volume: 0-15         | 5. RSI & độ êm biến động: 0-10 | 6. Độ mượt KER: 2-10
     """
-    score = 0.0
+    score = 17.0 if regime == "TRENDING" else 12.0
+    if sign * (a.h_ema20[h] - a.h_ema20[h - 1]) > 0:
+        score += 5.0
+    ema_gap = max(0.0, sign * (a.h_ema20[h] - a.h_ema50[h]) / max(a.h_ema50[h], 1e-10))
+    score += min(6.0, ema_gap * 250.0 + min(3.0, max(0.0, (a.h_adx[h] - 18.0) * 0.2)))
 
-    # 1. Xu hướng 1H & Chế độ Thị trường (tối đa 28đ)
-    score += 17.0 if market_regime == "TRENDING" else 12.0
-    if side == "LONG":
-        if h["ema20"] > h_prev["ema20"]:
-            score += 5.0
-        ema_gap_pct = max(0.0, (h["ema20"] - h["ema50"]) / max(h["ema50"], 1e-10))
-    else:
-        if h["ema20"] < h_prev["ema20"]:
-            score += 5.0
-        ema_gap_pct = max(0.0, (h["ema50"] - h["ema20"]) / max(h["ema50"], 1e-10))
-
-    htf_adx = float(h["adx"]) if pd.notna(h["adx"]) else 20.0
-    adx_bonus = min(3.0, max(0.0, (htf_adx - 18.0) * 0.2))
-    score += min(6.0, ema_gap_pct * 250.0 + adx_bonus)
-
-    # 2. Điểm vào 15m, Thân nến & Mô hình PBD (tối đa 24đ)
-    score += 16.0 if not is_crossover else 13.5
-    candle_span = max(float(c["high"] - c["low"]), 1e-10)
-    body_ratio = abs(float(c["close"] - c["open"])) / candle_span
+    score += 13.5 if is_crossover else 16.0
+    body_ratio = abs(a.close[i] - a.open[i]) / max(a.high[i] - a.low[i], 1e-10)
     score += min(5.0, body_ratio * 6.8)
-    if has_pbd_consolidation:
+    if has_pbd:
         score += 3.0
 
-    # 3. Hội tụ Volume Profile (tối đa 13đ)
     score += min(13.0, max(0.0, vp_bonus))
 
-    # 4. Xung lực MACD & Volume (tối đa 15đ)
-    if side == "LONG":
-        if c["macd_hist"] > 0 and c["macd_hist"] > prev["macd_hist"]:
-            score += 8.0
-        elif c["macd_hist"] > prev["macd_hist"]:
-            score += 5.0
-    else:
-        if c["macd_hist"] < 0 and c["macd_hist"] < prev["macd_hist"]:
-            score += 8.0
-        elif c["macd_hist"] < prev["macd_hist"]:
-            score += 5.0
+    macd, macd_prev = sign * a.macd_hist[i], sign * a.macd_hist[i - 1]
+    if macd > macd_prev:
+        score += 8.0 if macd > 0 else 5.0
+    score += min(7.0, max(1.5, a.vol_ratio[i] * 4.8))
 
-    vol_ratio = float(c["vol_ratio"]) if pd.notna(c["vol_ratio"]) else 1.0
-    score += min(7.0, max(1.5, vol_ratio * 4.8))
+    score += max(1.0, 6.5 - abs(a.rsi[i] - (50.0 + 3.0 * sign)) * 0.35)
+    score += 3.5 if 0.65 <= vol_heat <= 1.25 else (2.0 if vol_heat <= 1.65 else 0.5)
 
-    # 5. Vị trí ngọt RSI & Độ êm EWMA/ATR (tối đa 10đ)
-    rsi_val = float(c["rsi"])
-    ideal_rsi = 53.0 if side == "LONG" else 47.0
-    rsi_dist = abs(rsi_val - ideal_rsi)
-    score += max(1.0, 6.5 - (rsi_dist * 0.35))
-
-    if 0.65 <= vol_heat <= 1.25:
-        score += 3.5
-    elif vol_heat <= 1.65:
-        score += 2.0
-    else:
-        score += 0.5
-
-    # 6. Độ mượt cấu trúc sóng động (Kaufman Efficiency Ratio + Thân nến, tối đa 10đ)
     score += min(10.0, max(2.0, structure_bonus))
+    return round(float(min(100.0, max(0.0, score))), 1)
 
-    return round(min(100.0, max(0.0, score)), 1)
 
-
-def _compute_readiness_score(
-    htf_bias: str,
-    market_regime: str,
-    c: pd.Series,
-    priority_bonus: float,
-    cb_tripped: bool,
-) -> float:
+def _readiness_score(a: SymbolArrays, i: int, bias: str, regime: str, structure_bonus: float) -> float:
     """Điểm theo dõi (0 - 49đ) cho các mã đang HOLD."""
-    if cb_tripped or market_regime in ("HIGH_VOL_SHOCK", "PAUSED"):
+    if regime in ("HIGH_VOL_SHOCK", "PAUSED"):
         return 0.0
-    if market_regime == "SIDEWAYS":
-        return round(min(22.0, priority_bonus * 1.6), 1)
-
-    readiness = priority_bonus * 1.5
-    if htf_bias != "NEUTRAL":
-        readiness += 15.0 if market_regime == "TRENDING" else 10.0
-        if htf_bias == "BULLISH" and c["ema20"] > c["ema50"] and 42 <= c["rsi"] <= 68:
-            readiness += 12.0
-        elif htf_bias == "BEARISH" and c["ema20"] < c["ema50"] and 32 <= c["rsi"] <= 58:
-            readiness += 12.0
+    if regime == "SIDEWAYS":
+        return round(min(22.0, structure_bonus * 1.6), 1)
+    readiness = structure_bonus * 1.5 + (15.0 if regime == "TRENDING" else 10.0)
+    if bias == "BULLISH" and a.ema20[i] > a.ema50[i] and 42 <= a.rsi[i] <= 68:
+        readiness += 12.0
+    elif bias == "BEARISH" and a.ema20[i] < a.ema50[i] and 32 <= a.rsi[i] <= 58:
+        readiness += 12.0
     return round(min(49.0, readiness), 1)
+
+
+def decide_signal(
+    a: SymbolArrays,
+    i: int,
+    h: int,
+    price: float,
+    cfg: MultiBotV3Config,
+    vp: Optional[dict] = None,
+) -> SignalDecision:
+    """
+    Ra quyết định tại nến LTF đã đóng `i` và nến HTF đã đóng `h`, với giá vào lệnh dự kiến `price`.
+    Đây là nơi duy nhất chứa luật vào lệnh của v3.
+    """
+    d = SignalDecision()
+    d.htf_bias = _htf_bias(a, h, cfg)
+    d.structure_bonus = compute_dynamic_structure_bonus(a.ltf_ker[i], a.h_ker[h], a.ltf_clean[i])
+    d.vol_scale_factor, d.vol_heat = compute_vol_scale_factor(
+        a.ewma_vol_ratio[i], a.atr_spike_ratio[i], a.h_ewma_vol_ratio[h], cfg
+    )
+    d.cb_reasons = _circuit_breaker_reasons(a, i, price, cfg)
+    d.market_regime = classify_market_regime(
+        d.htf_bias, a.h_adx[h], a.h_chop[h], a.ltf_chop[i], bool(d.cb_reasons), cfg
+    )
+
+    sign = -1 if d.htf_bias == "BEARISH" else 1
+    side = "LONG" if sign > 0 else "SHORT"
+    d.sl_price, d.tp1_price, d.tp2_price, d.sl_pct, d.tp1_pct, d.tp2_pct = calculate_sl_tp_levels(
+        side, price, a.atr[i], cfg
+    )
+    d.score = _readiness_score(a, i, d.htf_bias, d.market_regime, d.structure_bonus)
+
+    if d.cb_reasons:
+        d.vol_scale_factor = 0.0
+        d.reason = f"[CHỐT 5 NGẮT MẠCH] {', '.join(d.cb_reasons)}"
+        return d
+    if d.market_regime == "SIDEWAYS":
+        d.reason = (
+            f"[LỌC REGIME: SIDEWAYS] Đứng ngoài tránh nhiễu "
+            f"({cfg.htf_timeframe.upper()} ADX={a.h_adx[h]:.1f}, CHOP={a.h_chop[h]:.1f})"
+        )
+        return d
+
+    # Viết 1 lần cho cả LONG (sign=+1) và SHORT (sign=-1)
+    gap, gap_prev = sign * (a.ema20[i] - a.ema50[i]), sign * (a.ema20[i - 1] - a.ema50[i - 1])
+    is_cross = d.market_regime == "TRENDING" and gap_prev <= 0 < gap
+    probe = a.low[i] if sign > 0 else a.high[i]
+    is_pullback = (
+        gap > 0
+        and sign * (probe - a.ema20[i]) <= 0.35 * a.atr[i]
+        and sign * (a.close[i] - a.ema20[i]) > 0
+        and sign * (a.close[i] - a.open[i]) > 0
+    )
+    macd, macd_prev = sign * a.macd_hist[i], sign * a.macd_hist[i - 1]
+    rsi_ok = 44.0 <= a.rsi[i] <= 66.0 if sign > 0 else 34.0 <= a.rsi[i] <= 56.0
+    if not (rsi_ok and (macd > 0 or macd > macd_prev) and (is_cross or is_pullback)):
+        d.reason = f"Chờ setup ({d.market_regime} | {cfg.htf_timeframe.upper()}={d.htf_bias}, ADX={a.h_adx[h]:.1f})"
+        return d
+
+    reject = _impulse_reject_reason(a, i, sign, price, cfg)
+    vp_bonus = 0.0
+    if not reject:
+        if vp is None:
+            vp = compute_volume_profile_arrays(
+                a.low, a.high, a.volume, i, price, cfg.vp_lookback_bars, cfg.vp_num_bins, cfg.vp_value_area_pct
+            )
+        reject, vp_bonus = _volume_profile_check(a, i, sign, price, d.sl_price, vp, cfg)
+    if reject:
+        d.reason = f"[LỌC CẤU TRÚC PBD/VP] {reject}"
+        return d
+
+    d.has_pbd = _has_push_then_base(a, i, sign)
+    d.score = _opportunity_score(
+        a, i, h, sign, d.market_regime, is_cross, d.has_pbd, vp_bonus, d.structure_bonus, d.vol_heat
+    )
+    if d.score < cfg.min_signal_score:
+        d.reason = f"Có form {side} ({d.market_regime}) nhưng Score ({d.score}) < ngưỡng {cfg.min_signal_score}"
+        return d
+
+    d.action = side
+    setup = "EMA20 cắt EMA50" if is_cross else f"Pullback EMA20{' [PBD]' if d.has_pbd else ''}"
+    d.reason = (
+        f"{cfg.htf_timeframe.upper()} {'BULL' if sign > 0 else 'BEAR'} ({d.market_regime}) + {cfg.timeframe} {setup} | "
+        f"VP={vp.get('price_zone', 'UNKNOWN')} (POC={vp['poc']:.2f}) | VolScale={d.vol_scale_factor*100:.0f}%"
+    )
+    return d
+
+
+def keep_closed_bars(df: pd.DataFrame, timeframe: str, now_ms: int) -> pd.DataFrame:
+    """Chỉ giữ nến đã đóng thật (không giả định nến cuối cùng luôn là nến đang chạy)."""
+    tf_ms = int(_timeframe_to_minutes(timeframe) * 60_000)
+    return df[df["timestamp"] + tf_ms <= now_ms].reset_index(drop=True)
 
 
 def evaluate_asset_strategy(
@@ -373,419 +444,71 @@ def evaluate_asset_strategy(
     live_price: float,
     cfg: MultiBotV3Config,
     underlying_type: str = "",
+    now_ms: Optional[int] = None,
 ) -> AssetSignalPlan:
-    asset_group = classify_asset_category(symbol, underlying_type)
-    df_ltf = enrich_indicators(df_ltf_raw, ewma_lambda=cfg.ewma_lambda)
-    df_htf = enrich_indicators(df_htf_raw, ewma_lambda=cfg.ewma_lambda)
+    """Lớp vỏ cho bot chạy thật: chuẩn bị dữ liệu, gọi `decide_signal()`, rồi thêm các chốt chỉ có ở live."""
+    now_ms = int(now_ms if now_ms is not None else pd.Timestamp.now(tz="UTC").timestamp() * 1000)
+    ltf = keep_closed_bars(df_ltf_raw, cfg.timeframe, now_ms)
+    htf = keep_closed_bars(df_htf_raw, cfg.htf_timeframe, now_ms)
+    if len(ltf) < MIN_LTF_BARS + 1 or len(htf) < MIN_HTF_BARS + 1:
+        raise ValueError(f"Chưa đủ lịch sử nến ({len(ltf)} {cfg.timeframe}, {len(htf)} {cfg.htf_timeframe})")
 
-    c = df_ltf.iloc[-2]
-    prev = df_ltf.iloc[-3]
-    h = df_htf.iloc[-2]
-    h_prev = df_htf.iloc[-3]
-
-    ltf_ker = float(c["ker"]) if pd.notna(c["ker"]) else 0.25
-    htf_ker = float(h["ker"]) if pd.notna(h["ker"]) else 0.25
-    ltf_clean = float(c["body_cleanliness"]) if pd.notna(c["body_cleanliness"]) else 0.45
-    priority_bonus = compute_dynamic_structure_bonus(ltf_ker, htf_ker, ltf_clean)
-
-    entry_ref = live_price if live_price > 0 else float(c["close"])
-    atr_val = float(c["atr"])
-    px_digits = 4 if entry_ref < 10 else 2
-
-    # Rolling Volume Profile (POC, VAH, VAL)
-    vp = compute_volume_profile(
-        df_ltf,
-        ref_price=entry_ref,
-        lookback_bars=cfg.vp_lookback_bars,
-        num_bins=cfg.vp_num_bins,
-        value_area_pct=cfg.vp_value_area_pct,
+    a = SymbolArrays(ltf, htf, cfg.ewma_lambda)
+    i, h = len(ltf) - 1, len(htf) - 1
+    price = live_price if live_price > 0 else float(a.close[i])
+    vp = compute_volume_profile_arrays(
+        a.low, a.high, a.volume, i, price, cfg.vp_lookback_bars, cfg.vp_num_bins, cfg.vp_value_area_pct
     )
-    vp_zone = str(vp.get("price_zone") or "UNKNOWN")
+    d = decide_signal(a, i, h, price, cfg, vp=vp)
 
-    # Chốt 0: Kiểm tra thanh khoản phiên (tự động co giãn ngưỡng tuổi nến theo timeframe 15m/1H/4H)
-    recent_3_vol = float(df_ltf.iloc[-4:-1]["volume"].sum())
-    now_utc = pd.Timestamp.now(tz="UTC")
-    last_closed_dt = df_ltf.iloc[-2]["datetime"]
-    candle_age_minutes = (now_utc - last_closed_dt).total_seconds() / 60.0
-    max_stale_minutes = max(60.0, _timeframe_to_minutes(cfg.timeframe) * 4.0)
-    market_paused = (recent_3_vol <= 0) or (candle_age_minutes > max_stale_minutes)
-
-    # Chốt 1: Xu hướng khung lớn HTF (4H EMA200 + hướng DI + độ dốc EMA50)
-    h_slope_ref = df_htf.iloc[-4] if len(df_htf) >= 5 else h_prev
-    htf_bull = (h["close"] > h["ema50"]) and (h["ema20"] >= h["ema50"] * 0.998)
-    htf_bear = (h["close"] < h["ema50"]) and (h["ema20"] <= h["ema50"] * 1.002)
-    if cfg.require_htf_macro_alignment:
-        htf_bull = (
-            htf_bull
-            and (h["close"] > h["ema200"])
-            and (h["plus_di"] > h["minus_di"])
-            and (h["ema50"] >= h_slope_ref["ema50"])
+    ltf_minutes = _timeframe_to_minutes(cfg.timeframe)
+    signal_age_min = (now_ms - int(a.ltf_ts[i])) / 60_000.0 - ltf_minutes
+    paused = float(a.volume[i - 2 : i + 1].sum()) <= 0 or signal_age_min > ltf_minutes * 3.0
+    if paused:
+        d.action, d.score, d.market_regime = "HOLD", 0.0, "PAUSED"
+        d.reason = "Phiên tạm nghỉ hoặc không có thanh khoản mới"
+    elif d.action != "HOLD" and signal_age_min > cfg.max_signal_age_minutes:
+        d.action = "HOLD"
+        d.reason = (
+            f"[TÍN HIỆU CŨ] Nến đóng đã {signal_age_min:.0f} phút (> {cfg.max_signal_age_minutes:.0f}) "
+            f"-> Không vào trễ, chờ nến mới"
         )
-        htf_bear = (
-            htf_bear
-            and (h["close"] < h["ema200"])
-            and (h["minus_di"] > h["plus_di"])
-            and (h["ema50"] <= h_slope_ref["ema50"])
-        )
-    if htf_bull and not htf_bear:
-        htf_bias = "BULLISH"
-    elif htf_bear and not htf_bull:
-        htf_bias = "BEARISH"
-    else:
-        htf_bias = "NEUTRAL"
 
-    # Chốt 5: Cầu chì bảo vệ vốn (Volatility & News-Shock Circuit Breaker)
-    recent_window = df_ltf.iloc[-5:]
-    max_recent_candle_range = float(recent_window["candle_range_pct"].max())
-    window_high = max(float(recent_window["high"].max()), entry_ref)
-    window_low = min(float(recent_window["low"].min()), entry_ref)
-    window_1h_swing_pct = (window_high - window_low) / max(window_low, 1e-10)
-    atr_spike_ratio = float(c["atr_spike_ratio"]) if pd.notna(c["atr_spike_ratio"]) else 1.0
-    ewma_vol_ratio = float(c["ewma_vol_ratio"]) if pd.notna(c["ewma_vol_ratio"]) else 1.0
-    htf_ewma_vol_ratio = float(h["ewma_vol_ratio"]) if pd.notna(h["ewma_vol_ratio"]) else 1.0
-    atr_pct = float(c["atr_pct"])
-
-    vol_scale_factor, vol_heat = compute_vol_scale_factor(
-        ewma_vol_ratio, atr_spike_ratio, htf_ewma_vol_ratio, cfg
-    )
-
-    cb_reasons = []
-    if cfg.enable_circuit_breaker:
-        if atr_spike_ratio > cfg.cb_max_atr_spike_ratio:
-            cb_reasons.append(f"ATR vọt {atr_spike_ratio:.2f}x")
-        if max_recent_candle_range > cfg.cb_max_candle_range_pct:
-            cb_reasons.append(f"Nến {cfg.timeframe} giật {max_recent_candle_range*100:.2f}%")
-        if window_1h_swing_pct > cfg.cb_max_1h_swing_pct:
-            cb_reasons.append(f"Biên độ 4 nến {window_1h_swing_pct*100:.2f}%")
-        if atr_pct > cfg.cb_max_atr_pct:
-            cb_reasons.append(f"ATR/Giá {atr_pct*100:.2f}%")
-
-    cb_tripped = len(cb_reasons) > 0
-    ltf_chop_val = round(float(c["chop"]), 1) if pd.notna(c["chop"]) else 50.0
-    market_regime = (
-        "PAUSED"
-        if market_paused
-        else classify_market_regime(htf_bias, h, ltf_chop_val, cb_tripped, cfg)
-    )
-
-    htf_adx_val = round(float(h["adx"]), 1) if pd.notna(h["adx"]) else 0.0
-    htf_chop_val = round(float(h["chop"]), 1) if pd.notna(h["chop"]) else 50.0
-
+    px_digits = 4 if price < 10 else 2
     metrics = {
-        "live_price": round(entry_ref, px_digits),
-        "ltf_close": round(float(c["close"]), px_digits),
-        "ltf_ema20": round(float(c["ema20"]), px_digits),
-        "ltf_ema50": round(float(c["ema50"]), px_digits),
-        "ltf_rsi": round(float(c["rsi"]), 1),
-        "ltf_atr": round(atr_val, px_digits),
-        "ltf_macd_hist": round(float(c["macd_hist"]), 4),
-        "htf_close": round(float(h["close"]), px_digits),
-        "htf_ema20": round(float(h["ema20"]), px_digits),
-        "htf_ema50": round(float(h["ema50"]), px_digits),
-        "htf_rsi": round(float(h["rsi"]), 1),
-        "htf_adx": htf_adx_val,
-        "htf_chop": htf_chop_val,
-        "structure_ker_score": priority_bonus,
-        "ewma_vol_ratio": round(ewma_vol_ratio, 2),
-        "vol_heat": vol_heat,
-        "vol_scale_factor": vol_scale_factor,
+        "live_price": round(price, px_digits),
+        "ltf_close": round(float(a.close[i]), px_digits),
+        "ltf_ema20": round(float(a.ema20[i]), px_digits),
+        "ltf_ema50": round(float(a.ema50[i]), px_digits),
+        "ltf_rsi": round(float(a.rsi[i]), 1),
+        "ltf_atr": float(a.atr[i]),
+        "ltf_macd_hist": round(float(a.macd_hist[i]), 4),
+        "htf_adx": round(float(a.h_adx[h]), 1),
+        "htf_chop": round(float(a.h_chop[h]), 1),
+        "structure_ker_score": d.structure_bonus,
+        "vol_heat": d.vol_heat,
         "vp_poc": round(float(vp["poc"]), px_digits),
         "vp_vah": round(float(vp["vah"]), px_digits),
         "vp_val": round(float(vp["val"]), px_digits),
-        "vp_zone": vp_zone,
-        "market_paused": market_paused,
-        "market_regime": market_regime,
-        "cb_tripped": cb_tripped,
-        "cb_reasons": cb_reasons,
-        "cb_atr_spike_ratio": round(atr_spike_ratio, 2),
-        "cb_max_15m_range_pct": round(max_recent_candle_range * 100, 2),
-        "cb_1h_swing_pct": round(window_1h_swing_pct * 100, 2),
+        "signal_age_min": round(signal_age_min, 1),
+        "cb_reasons": d.cb_reasons,
     }
-
-    ref_side = "SHORT" if htf_bias == "BEARISH" else "LONG"
-    ref_sl, ref_tp1, ref_tp2, ref_sl_p, ref_tp1_p, ref_tp2_p = calculate_sl_tp_levels(
-        ref_side, entry_ref, atr_val, cfg
-    )
-
-    if market_paused:
-        return AssetSignalPlan(
-            symbol=symbol,
-            asset_group=asset_group,
-            action="HOLD",
-            score=0.0,
-            reason="Phiên tạm nghỉ hoặc không có thanh khoản mới",
-            htf_bias=htf_bias,
-            market_regime="PAUSED",
-            vol_scale_factor=vol_scale_factor,
-            vp_zone=vp_zone,
-            entry_price=entry_ref,
-            sl_price=ref_sl,
-            tp1_price=ref_tp1,
-            tp2_price=ref_tp2,
-            sl_pct_actual=ref_sl_p,
-            tp1_pct_actual=ref_tp1_p,
-            tp2_pct_actual=ref_tp2_p,
-            metrics=metrics,
-        )
-
-    if cb_tripped:
-        return AssetSignalPlan(
-            symbol=symbol,
-            asset_group=asset_group,
-            action="HOLD",
-            score=0.0,
-            reason=f"[CHỐT 5 NGẮT MẠCH] {', '.join(cb_reasons)}",
-            htf_bias=htf_bias,
-            market_regime="HIGH_VOL_SHOCK",
-            vol_scale_factor=0.0,
-            vp_zone=vp_zone,
-            entry_price=entry_ref,
-            sl_price=ref_sl,
-            tp1_price=ref_tp1,
-            tp2_price=ref_tp2,
-            sl_pct_actual=ref_sl_p,
-            tp1_pct_actual=ref_tp1_p,
-            tp2_pct_actual=ref_tp2_p,
-            metrics=metrics,
-        )
-
-    # Bộ lọc Chế độ Thị trường (Regime Filter - đứng ngoài khi thị trường đi ngang nhiễu)
-    if market_regime == "SIDEWAYS":
-        readiness = _compute_readiness_score(htf_bias, market_regime, c, priority_bonus, cb_tripped)
-        return AssetSignalPlan(
-            symbol=symbol,
-            asset_group=asset_group,
-            action="HOLD",
-            score=readiness,
-            reason=f"[LỌC REGIME: SIDEWAYS] Đứng ngoài tránh nhiễu ({cfg.htf_timeframe.upper()} ADX={htf_adx_val}, CHOP={htf_chop_val})",
-            htf_bias=htf_bias,
-            market_regime=market_regime,
-            vol_scale_factor=vol_scale_factor,
-            vp_zone=vp_zone,
-            entry_price=entry_ref,
-            sl_price=ref_sl,
-            tp1_price=ref_tp1,
-            tp2_price=ref_tp2,
-            sl_pct_actual=ref_sl_p,
-            tp1_pct_actual=ref_tp1_p,
-            tp2_pct_actual=ref_tp2_p,
-            metrics=metrics,
-        )
-
-    # Khi ở pha TRANSITION (sóng nhẹ/chuyển pha), cấm tín hiệu Crossover, chỉ nhận Pullback
-    allow_crossover = market_regime == "TRENDING"
-
-    # Xét tín hiệu LONG
-    ltf_uptrend = c["ema20"] > c["ema50"]
-    ema_bull_cross = allow_crossover and (prev["ema20"] <= prev["ema50"]) and (c["ema20"] > c["ema50"])
-    ema_bull_pullback = (
-        ltf_uptrend
-        and (c["low"] <= c["ema20"] + 0.35 * atr_val)
-        and (c["close"] > c["ema20"])
-        and (c["close"] > c["open"])
-    )
-    macd_bull_ok = (c["macd_hist"] > 0) or (c["macd_hist"] > prev["macd_hist"])
-    rsi_bull_ok = 44.0 <= c["rsi"] <= 66.0
-
-    if htf_bias == "BULLISH" and rsi_bull_ok and macd_bull_ok and (ema_bull_cross or ema_bull_pullback):
-        sl, tp1, tp2, sl_p, tp1_p, tp2_p = calculate_sl_tp_levels("LONG", entry_ref, atr_val, cfg)
-        pn_ok, pn_reject, vp_bonus, has_pbd = evaluate_patrick_nill_structure(
-            "LONG", df_ltf, c, entry_ref, sl, atr_val, vp, cfg
-        )
-        if not pn_ok:
-            readiness = _compute_readiness_score(htf_bias, market_regime, c, priority_bonus, cb_tripped)
-            return AssetSignalPlan(
-                symbol=symbol,
-                asset_group=asset_group,
-                action="HOLD",
-                score=readiness,
-                reason=f"[LỌC CẤU TRÚC PBD/VP] {pn_reject}",
-                htf_bias=htf_bias,
-                market_regime=market_regime,
-                vol_scale_factor=vol_scale_factor,
-                vp_zone=vp_zone,
-                entry_price=entry_ref,
-                sl_price=sl,
-                tp1_price=tp1,
-                tp2_price=tp2,
-                sl_pct_actual=sl_p,
-                tp1_pct_actual=tp1_p,
-                tp2_pct_actual=tp2_p,
-                metrics=metrics,
-            )
-
-        score = _compute_opportunity_score_v3(
-            "LONG",
-            market_regime,
-            ema_bull_cross,
-            has_pbd,
-            vp_bonus,
-            c,
-            prev,
-            h,
-            h_prev,
-            priority_bonus,
-            vol_heat,
-        )
-        pbd_tag = " [PBD]" if has_pbd else ""
-        setup_name = "EMA20 cắt lên EMA50" if ema_bull_cross else f"Pullback EMA20{pbd_tag}"
-        if score >= cfg.min_signal_score:
-            return AssetSignalPlan(
-                symbol=symbol,
-                asset_group=asset_group,
-                action="LONG",
-                score=score,
-                reason=(
-                    f"{cfg.htf_timeframe.upper()} BULL ({market_regime}) + {cfg.timeframe} {setup_name} | VP={vp_zone} "
-                    f"(POC={metrics['vp_poc']}) | VolScale={vol_scale_factor*100:.0f}%"
-                ),
-                htf_bias=htf_bias,
-                market_regime=market_regime,
-                vol_scale_factor=vol_scale_factor,
-                vp_zone=vp_zone,
-                entry_price=entry_ref,
-                sl_price=sl,
-                tp1_price=tp1,
-                tp2_price=tp2,
-                sl_pct_actual=sl_p,
-                tp1_pct_actual=tp1_p,
-                tp2_pct_actual=tp2_p,
-                metrics=metrics,
-            )
-        return AssetSignalPlan(
-            symbol=symbol,
-            asset_group=asset_group,
-            action="HOLD",
-            score=score,
-            reason=f"Có form LONG ({market_regime}) nhưng Score ({score}) < ngưỡng {cfg.min_signal_score}",
-            htf_bias=htf_bias,
-            market_regime=market_regime,
-            vol_scale_factor=vol_scale_factor,
-            vp_zone=vp_zone,
-            entry_price=entry_ref,
-            sl_price=sl,
-            tp1_price=tp1,
-            tp2_price=tp2,
-            sl_pct_actual=sl_p,
-            tp1_pct_actual=tp1_p,
-            tp2_pct_actual=tp2_p,
-            metrics=metrics,
-        )
-
-    # Xét tín hiệu SHORT
-    ltf_downtrend = c["ema20"] < c["ema50"]
-    ema_bear_cross = allow_crossover and (prev["ema20"] >= prev["ema50"]) and (c["ema20"] < c["ema50"])
-    ema_bear_pullback = (
-        ltf_downtrend
-        and (c["high"] >= c["ema20"] - 0.35 * atr_val)
-        and (c["close"] < c["ema20"])
-        and (c["close"] < c["open"])
-    )
-    macd_bear_ok = (c["macd_hist"] < 0) or (c["macd_hist"] < prev["macd_hist"])
-    rsi_bear_ok = 34.0 <= c["rsi"] <= 56.0
-
-    if htf_bias == "BEARISH" and rsi_bear_ok and macd_bear_ok and (ema_bear_cross or ema_bear_pullback):
-        sl, tp1, tp2, sl_p, tp1_p, tp2_p = calculate_sl_tp_levels("SHORT", entry_ref, atr_val, cfg)
-        pn_ok, pn_reject, vp_bonus, has_pbd = evaluate_patrick_nill_structure(
-            "SHORT", df_ltf, c, entry_ref, sl, atr_val, vp, cfg
-        )
-        if not pn_ok:
-            readiness = _compute_readiness_score(htf_bias, market_regime, c, priority_bonus, cb_tripped)
-            return AssetSignalPlan(
-                symbol=symbol,
-                asset_group=asset_group,
-                action="HOLD",
-                score=readiness,
-                reason=f"[LỌC CẤU TRÚC PBD/VP] {pn_reject}",
-                htf_bias=htf_bias,
-                market_regime=market_regime,
-                vol_scale_factor=vol_scale_factor,
-                vp_zone=vp_zone,
-                entry_price=entry_ref,
-                sl_price=sl,
-                tp1_price=tp1,
-                tp2_price=tp2,
-                sl_pct_actual=sl_p,
-                tp1_pct_actual=tp1_p,
-                tp2_pct_actual=tp2_p,
-                metrics=metrics,
-            )
-
-        score = _compute_opportunity_score_v3(
-            "SHORT",
-            market_regime,
-            ema_bear_cross,
-            has_pbd,
-            vp_bonus,
-            c,
-            prev,
-            h,
-            h_prev,
-            priority_bonus,
-            vol_heat,
-        )
-        pbd_tag = " [PBD]" if has_pbd else ""
-        setup_name = "EMA20 cắt xuống EMA50" if ema_bear_cross else f"Pullback EMA20{pbd_tag}"
-        if score >= cfg.min_signal_score:
-            return AssetSignalPlan(
-                symbol=symbol,
-                asset_group=asset_group,
-                action="SHORT",
-                score=score,
-                reason=(
-                    f"{cfg.htf_timeframe.upper()} BEAR ({market_regime}) + {cfg.timeframe} {setup_name} | VP={vp_zone} "
-                    f"(POC={metrics['vp_poc']}) | VolScale={vol_scale_factor*100:.0f}%"
-                ),
-                htf_bias=htf_bias,
-                market_regime=market_regime,
-                vol_scale_factor=vol_scale_factor,
-                vp_zone=vp_zone,
-                entry_price=entry_ref,
-                sl_price=sl,
-                tp1_price=tp1,
-                tp2_price=tp2,
-                sl_pct_actual=sl_p,
-                tp1_pct_actual=tp1_p,
-                tp2_pct_actual=tp2_p,
-                metrics=metrics,
-            )
-        return AssetSignalPlan(
-            symbol=symbol,
-            asset_group=asset_group,
-            action="HOLD",
-            score=score,
-            reason=f"Có form SHORT ({market_regime}) nhưng Score ({score}) < ngưỡng {cfg.min_signal_score}",
-            htf_bias=htf_bias,
-            market_regime=market_regime,
-            vol_scale_factor=vol_scale_factor,
-            vp_zone=vp_zone,
-            entry_price=entry_ref,
-            sl_price=sl,
-            tp1_price=tp1,
-            tp2_price=tp2,
-            sl_pct_actual=sl_p,
-            tp1_pct_actual=tp1_p,
-            tp2_pct_actual=tp2_p,
-            metrics=metrics,
-        )
-
-    readiness = _compute_readiness_score(htf_bias, market_regime, c, priority_bonus, cb_tripped)
     return AssetSignalPlan(
         symbol=symbol,
-        asset_group=asset_group,
-        action="HOLD",
-        score=readiness,
-        reason=f"Chờ setup ({market_regime} | {cfg.htf_timeframe.upper()}={htf_bias}, ADX={htf_adx_val}, VP={vp_zone})",
-        htf_bias=htf_bias,
-        market_regime=market_regime,
-        vol_scale_factor=vol_scale_factor,
-        vp_zone=vp_zone,
-        entry_price=entry_ref,
-        sl_price=ref_sl,
-        tp1_price=ref_tp1,
-        tp2_price=ref_tp2,
-        sl_pct_actual=ref_sl_p,
-        tp1_pct_actual=ref_tp1_p,
-        tp2_pct_actual=ref_tp2_p,
+        asset_group=classify_asset_category(symbol, underlying_type),
+        action=d.action,
+        score=d.score,
+        reason=d.reason,
+        htf_bias=d.htf_bias,
+        market_regime=d.market_regime,
+        vol_scale_factor=d.vol_scale_factor,
+        vp_zone=str(vp.get("price_zone") or "UNKNOWN"),
+        entry_price=price,
+        sl_price=d.sl_price,
+        tp1_price=d.tp1_price,
+        tp2_price=d.tp2_price,
+        sl_pct_actual=d.sl_pct,
+        tp1_pct_actual=d.tp1_pct,
+        tp2_pct_actual=d.tp2_pct,
         metrics=metrics,
     )

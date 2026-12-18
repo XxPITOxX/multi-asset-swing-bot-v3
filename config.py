@@ -107,6 +107,7 @@ class MultiBotV3Config:
     portfolio_reserve_ratio: float
     futures_budget_cap_usdt: float
     min_signal_score: float
+    max_signal_age_minutes: float
 
     # [V3 Upgrade 1] Consistent Patrick Nill Risk Sizing & EWMA/GARCH Volatility Scaling
     enable_risk_based_sizing: bool
@@ -164,6 +165,16 @@ class MultiBotV3Config:
     cb_max_1h_swing_pct: float
     cb_max_atr_pct: float
 
+    # Bộ lọc phiên & lịch báo cáo thu nhập (chỉ chặn MỞ lệnh mới)
+    enable_session_filter: bool
+    session_skip_open_minutes: int
+    session_skip_close_minutes: int
+    enable_earnings_filter: bool
+    earnings_days_before: int
+    earnings_days_after: int
+    earnings_manual_file: Path
+    earnings_cache_file: Path
+
     poll_interval_seconds: int
     state_file: Path
 
@@ -197,6 +208,7 @@ class MultiBotV3Config:
             portfolio_reserve_ratio=float(os.getenv("PORTFOLIO_RESERVE_RATIO", "0.20")),
             futures_budget_cap_usdt=float(os.getenv("FUTURES_BUDGET_CAP_USDT", "0.0")),
             min_signal_score=float(os.getenv("MIN_SIGNAL_SCORE", "72.0")),
+            max_signal_age_minutes=max(2.0, float(os.getenv("MAX_SIGNAL_AGE_MINUTES", "10"))),
             enable_risk_based_sizing=_get_bool("ENABLE_RISK_BASED_SIZING", True),
             risk_per_trade_pct=float(os.getenv("RISK_PER_TRADE_PCT", "0.007")),
             enable_vol_scaling=_get_bool("ENABLE_VOL_SCALING", True),
@@ -243,6 +255,14 @@ class MultiBotV3Config:
             cb_max_candle_range_pct=float(os.getenv("CB_MAX_CANDLE_RANGE_PCT", "0.048")),
             cb_max_1h_swing_pct=float(os.getenv("CB_MAX_1H_SWING_PCT", "0.080")),
             cb_max_atr_pct=float(os.getenv("CB_MAX_ATR_PCT", "0.030")),
+            enable_session_filter=_get_bool("ENABLE_SESSION_FILTER", True),
+            session_skip_open_minutes=max(0, int(os.getenv("SESSION_SKIP_OPEN_MINUTES", "30"))),
+            session_skip_close_minutes=max(0, int(os.getenv("SESSION_SKIP_CLOSE_MINUTES", "30"))),
+            enable_earnings_filter=_get_bool("ENABLE_EARNINGS_FILTER", True),
+            earnings_days_before=max(0, int(os.getenv("EARNINGS_DAYS_BEFORE", "1"))),
+            earnings_days_after=max(0, int(os.getenv("EARNINGS_DAYS_AFTER", "1"))),
+            earnings_manual_file=BASE_DIR / "earnings_dates.txt",
+            earnings_cache_file=BASE_DIR / "earnings_cache.json",
             poll_interval_seconds=int(os.getenv("POLL_INTERVAL_SECONDS", "45")),
             state_file=BASE_DIR / "portfolio_state.json",
         )

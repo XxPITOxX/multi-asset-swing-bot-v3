@@ -3,16 +3,19 @@ import json
 import math
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import ccxt
 import numpy as np
 import pandas as pd
 
-from config import BASE_DIR, MultiBotV3Config, classify_asset_category
-from indicators import enrich_indicators
-from strategy import calculate_sl_tp_levels, compute_dynamic_structure_bonus, compute_vol_scale_factor
+from config import BASE_DIR, MultiBotV3Config, classify_asset_category, normalize_watchlist_entry
+from earnings_calendar import EarningsCalendar
+from market_calendar import session_block_reason, to_new_york
+from pbd import precompute_pbd_signals
+from strategy import MIN_HTF_BARS, MIN_LTF_BARS, SymbolArrays, decide_signal
 
 
 CACHE_DIR = BASE_DIR / "backtest_cache"
@@ -276,88 +279,8 @@ class HistoricalDataManager:
         return df
 
 
-def fast_volume_profile_arrays(
-    lows_arr: np.ndarray,
-    highs_arr: np.ndarray,
-    vols_arr: np.ndarray,
-    end_inclusive_idx: int,
-    ref_price: float,
-    lookback_bars: int = 168,
-    num_bins: int = 48,
-    value_area_pct: float = 0.70,
-) -> dict:
-    start_idx = max(0, end_inclusive_idx - lookback_bars + 1)
-    w_lows = lows_arr[start_idx : end_inclusive_idx + 1]
-    w_highs = highs_arr[start_idx : end_inclusive_idx + 1]
-    w_vols = vols_arr[start_idx : end_inclusive_idx + 1]
-
-    if len(w_lows) < 10:
-        return {"valid": False, "poc": ref_price, "vah": ref_price, "val": ref_price, "price_zone": "UNKNOWN"}
-
-    min_low = float(w_lows.min())
-    max_high = float(w_highs.max())
-    total_vol = float(w_vols.sum())
-    if max_high <= min_low or total_vol <= 0:
-        return {"valid": False, "poc": ref_price, "vah": max_high, "val": min_low, "price_zone": "UNKNOWN"}
-
-    edges = np.linspace(min_low, max_high, num_bins + 1)
-    bin_lows = edges[:-1]
-    bin_highs = edges[1:]
-    bin_centers = 0.5 * (bin_lows + bin_highs)
-
-    overlap = (w_highs[:, None] >= bin_lows[None, :]) & (w_lows[:, None] <= bin_highs[None, :])
-    counts = overlap.sum(axis=1)
-    zero_mask = counts == 0
-    if np.any(zero_mask):
-        nearest_idx = np.clip(np.searchsorted(edges, w_lows[zero_mask], side="right") - 1, 0, num_bins - 1)
-        overlap[zero_mask, nearest_idx] = True
-        counts = overlap.sum(axis=1)
-
-    weights = overlap / counts[:, None]
-    bin_vols = (weights * w_vols[:, None]).sum(axis=0)
-
-    poc_idx = int(np.argmax(bin_vols))
-    poc_price = float(bin_centers[poc_idx])
-
-    target_vol = float(bin_vols.sum()) * value_area_pct
-    acc_vol = float(bin_vols[poc_idx])
-    low_i = poc_idx
-    high_i = poc_idx
-
-    while acc_vol < target_vol and (low_i > 0 or high_i < num_bins - 1):
-        up_v = float(bin_vols[high_i + 1]) if high_i < num_bins - 1 else -1.0
-        dn_v = float(bin_vols[low_i - 1]) if low_i > 0 else -1.0
-        if up_v >= dn_v and high_i < num_bins - 1:
-            high_i += 1
-            acc_vol += up_v
-        elif low_i > 0:
-            low_i -= 1
-            acc_vol += dn_v
-        else:
-            break
-
-    val_price = float(bin_lows[low_i])
-    vah_price = float(bin_highs[high_i])
-    if ref_price > vah_price:
-        zone = "ABOVE_VAH"
-    elif ref_price < val_price:
-        zone = "BELOW_VAL"
-    elif ref_price >= poc_price:
-        zone = "UPPER_VA"
-    else:
-        zone = "LOWER_VA"
-
-    return {
-        "valid": True,
-        "poc": poc_price,
-        "vah": vah_price,
-        "val": val_price,
-        "price_zone": zone,
-    }
-
-
-class PreparedSymbolArrays:
-    """Tiền xử lý mảng NumPy nhân quả (100% causal, zero lookahead) theo cặp khung LTF + HTF bất kỳ."""
+class PreparedSymbolArrays(SymbolArrays):
+    """Mảng của bot thật (`strategy.SymbolArrays`) + phần phụ trợ tra cứu thời gian cho backtest."""
 
     def __init__(
         self,
@@ -369,52 +292,16 @@ class PreparedSymbolArrays:
         ewma_lambda: float,
         use_legacy_v2_priority: bool = False,
     ):
+        super().__init__(df_ltf_raw, df_htf_raw, ewma_lambda)
         self.symbol = symbol
         self.meta = meta
         utype = meta.get("underlying_type", "")
+        self.legacy_priority_bonus = 0.0
+        self.asset_group = classify_asset_category(symbol, utype)
         if use_legacy_v2_priority:
             self.asset_group, self.legacy_priority_bonus = classify_v2_legacy_priority(symbol, utype)
-        else:
-            self.asset_group = classify_asset_category(symbol, utype)
-            self.legacy_priority_bonus = 0.0
-
-        ltf = enrich_indicators(df_ltf_raw, ewma_lambda=ewma_lambda)
-        htf = enrich_indicators(df_htf_raw, ewma_lambda=ewma_lambda)
-
-        self.ltf_ts = ltf["timestamp"].to_numpy(dtype=np.int64)
         self.ts_to_idx = {int(t): i for i, t in enumerate(self.ltf_ts)}
-
-        self.open = ltf["open"].to_numpy(dtype=float)
-        self.high = ltf["high"].to_numpy(dtype=float)
-        self.low = ltf["low"].to_numpy(dtype=float)
-        self.close = ltf["close"].to_numpy(dtype=float)
-        self.volume = ltf["volume"].to_numpy(dtype=float)
-        self.ema20 = ltf["ema20"].to_numpy(dtype=float)
-        self.ema50 = ltf["ema50"].to_numpy(dtype=float)
-        self.rsi = ltf["rsi"].to_numpy(dtype=float)
-        self.atr = ltf["atr"].to_numpy(dtype=float)
-        self.macd_hist = ltf["macd_hist"].to_numpy(dtype=float)
-        self.ltf_chop = np.nan_to_num(ltf["chop"].to_numpy(dtype=float), nan=50.0)
-        self.ltf_ker = np.nan_to_num(ltf["ker"].to_numpy(dtype=float), nan=0.25)
-        self.ltf_clean = np.nan_to_num(ltf["body_cleanliness"].to_numpy(dtype=float), nan=0.45)
-        self.vol_ratio = np.nan_to_num(ltf["vol_ratio"].to_numpy(dtype=float), nan=1.0)
-        self.ewma_vol_ratio = np.nan_to_num(ltf["ewma_vol_ratio"].to_numpy(dtype=float), nan=1.0)
-        self.atr_spike_ratio = np.nan_to_num(ltf["atr_spike_ratio"].to_numpy(dtype=float), nan=1.0)
-        self.atr_pct = np.nan_to_num(ltf["atr_pct"].to_numpy(dtype=float), nan=0.0)
-        self.candle_range_pct = np.nan_to_num(ltf["candle_range_pct"].to_numpy(dtype=float), nan=0.0)
-
-        self.htf_ts = htf["timestamp"].to_numpy(dtype=np.int64)
         self.htf_close_ts = self.htf_ts + timeframe_to_ms(htf_name)
-        self.h_close = htf["close"].to_numpy(dtype=float)
-        self.h_ema20 = htf["ema20"].to_numpy(dtype=float)
-        self.h_ema50 = htf["ema50"].to_numpy(dtype=float)
-        self.h_ema200 = htf["ema200"].to_numpy(dtype=float)
-        self.h_adx = np.nan_to_num(htf["adx"].to_numpy(dtype=float), nan=20.0)
-        self.h_plus_di = np.nan_to_num(htf["plus_di"].to_numpy(dtype=float), nan=20.0)
-        self.h_minus_di = np.nan_to_num(htf["minus_di"].to_numpy(dtype=float), nan=20.0)
-        self.h_chop = np.nan_to_num(htf["chop"].to_numpy(dtype=float), nan=50.0)
-        self.h_ker = np.nan_to_num(htf["ker"].to_numpy(dtype=float), nan=0.25)
-        self.h_ewma_vol_ratio = np.nan_to_num(htf["ewma_vol_ratio"].to_numpy(dtype=float), nan=1.0)
 
 
 @dataclass
@@ -435,6 +322,7 @@ class SimPosition:
     realized_pnl_so_far: float
     equity_at_entry: float
     score: float
+    setup: str = ""
 
 
 @dataclass
@@ -449,6 +337,8 @@ class ClosedTradeRecord:
     net_pnl_usdt: float
     equity_return_pct: float
     hold_hours: float
+    score: float = 0.0
+    setup: str = ""
 
 
 def round_step(qty: float, step: float) -> float:
@@ -464,302 +354,115 @@ def evaluate_bar_signal(
     cfg: MultiBotV3Config,
     version: str,
 ) -> Optional[dict]:
-    if i < 55:
+    """Tín hiệu tại nến `i` (đã đóng). v3 gọi thẳng `strategy.decide_signal()` mà bot thật đang dùng."""
+    if i < MIN_LTF_BARS:
         return None
-
     decision_ts = int(prep.ltf_ts[i]) + ltf_ms
     h_idx = int(np.searchsorted(prep.htf_close_ts, decision_ts, side="right") - 1)
-    if h_idx < 25:
+    if h_idx < MIN_HTF_BARS:
         return None
+    if float(prep.volume[i - 2 : i + 1].sum()) <= 0:
+        return None
+    if int(prep.ltf_ts[i]) - int(prep.ltf_ts[i - 1]) > ltf_ms * 4:
+        return None
+    if version == "v2":
+        return _evaluate_v2_bar(prep, i, h_idx)
 
-    if (prep.volume[i - 2] + prep.volume[i - 1] + prep.volume[i]) <= 0:
+    price = float(prep.close[i])
+    d = decide_signal(prep, i, h_idx, price, cfg)
+    if d.action == "HOLD":
         return None
-    if (int(prep.ltf_ts[i]) - int(prep.ltf_ts[i - 1])) > ltf_ms * 4:
-        return None
+    return {
+        "symbol": prep.symbol,
+        "side": d.action,
+        "score": d.score,
+        "market_regime": d.market_regime,
+        "entry_price": price,
+        "sl_price": d.sl_price,
+        "tp1_price": d.tp1_price,
+        "tp2_price": d.tp2_price,
+        "sl_pct_actual": d.sl_pct,
+        "vol_scale_factor": d.vol_scale_factor,
+    }
 
-    h_close = prep.h_close[h_idx]
-    h_ema20 = prep.h_ema20[h_idx]
-    h_ema50 = prep.h_ema50[h_idx]
-    h_ema200 = prep.h_ema200[h_idx]
+
+def _evaluate_v2_bar(prep: PreparedSymbolArrays, i: int, h_idx: int) -> Optional[dict]:
+    """Luật cũ của Bot v2, giữ nguyên chỉ để đối chiếu."""
+    h_close, h_ema20, h_ema50 = prep.h_close[h_idx], prep.h_ema20[h_idx], prep.h_ema50[h_idx]
     h_ema20_prev = prep.h_ema20[h_idx - 1]
-    h_slope_idx = max(0, h_idx - 2)
-
-    htf_bull = (h_close > h_ema50) and (h_ema20 >= h_ema50 * 0.998)
-    htf_bear = (h_close < h_ema50) and (h_ema20 <= h_ema50 * 1.002)
-    if version == "v3" and cfg.require_htf_macro_alignment:
-        htf_bull = (
-            htf_bull
-            and (h_close > h_ema200)
-            and (prep.h_plus_di[h_idx] > prep.h_minus_di[h_idx])
-            and (h_ema50 >= prep.h_ema50[h_slope_idx])
-        )
-        htf_bear = (
-            htf_bear
-            and (h_close < h_ema200)
-            and (prep.h_minus_di[h_idx] > prep.h_plus_di[h_idx])
-            and (h_ema50 <= prep.h_ema50[h_slope_idx])
-        )
-    if htf_bull and not htf_bear:
-        htf_bias = "BULLISH"
-    elif htf_bear and not htf_bull:
-        htf_bias = "BEARISH"
-    else:
+    bull = h_close > h_ema50 and h_ema20 >= h_ema50 * 0.998
+    bear = h_close < h_ema50 and h_ema20 <= h_ema50 * 1.002
+    if bull == bear:
         return None
 
-    # Chốt 5: Cầu chì bảo vệ vốn (v2 dùng ngưỡng cố định khung 15m; v3 dùng cấu hình khung 1H)
-    w_slice = slice(max(0, i - 3), i + 1)
-    max_recent_range = float(prep.candle_range_pct[w_slice].max())
-    w_high = float(prep.high[w_slice].max())
-    w_low = float(prep.low[w_slice].min())
-    w_swing = (w_high - w_low) / max(w_low, 1e-10)
+    w = slice(max(0, i - 3), i + 1)
+    w_low = float(prep.low[w].min())
+    w_swing = (float(prep.high[w].max()) - w_low) / max(w_low, 1e-10)
     atr_spike = float(prep.atr_spike_ratio[i])
-    atr_pct = float(prep.atr_pct[i])
-
-    if version == "v2":
-        if atr_spike > 2.2 or max_recent_range > 0.028 or w_swing > 0.048 or atr_pct > 0.015:
-            return None
-    elif cfg.enable_circuit_breaker:
-        if (
-            atr_spike > cfg.cb_max_atr_spike_ratio
-            or max_recent_range > cfg.cb_max_candle_range_pct
-            or w_swing > cfg.cb_max_1h_swing_pct
-            or atr_pct > cfg.cb_max_atr_pct
-        ):
-            return None
-
-    market_regime = "TRENDING"
-    allow_crossover = True
-    if version == "v3" and cfg.enable_regime_filter:
-        h_adx = float(prep.h_adx[h_idx])
-        h_chop = float(prep.h_chop[h_idx])
-        ltf_chop = float(prep.ltf_chop[i])
-        if (
-            h_chop > cfg.regime_max_chop_sideways
-            or ltf_chop > cfg.regime_max_chop_ltf
-            or h_adx < cfg.regime_min_adx_transition
-        ):
-            return None
-        if h_adx >= cfg.regime_min_adx_trend and h_chop <= cfg.regime_max_chop_trend:
-            market_regime = "TRENDING"
-            allow_crossover = True
-        else:
-            market_regime = "TRANSITION"
-            allow_crossover = False
-
-    c_close = prep.close[i]
-    c_open = prep.open[i]
-    c_high = prep.high[i]
-    c_low = prep.low[i]
-    c_ema20 = prep.ema20[i]
-    c_ema50 = prep.ema50[i]
-    p_ema20 = prep.ema20[i - 1]
-    p_ema50 = prep.ema50[i - 1]
-    c_rsi = prep.rsi[i]
-    c_atr = prep.atr[i]
-    c_macd = prep.macd_hist[i]
-    p_macd = prep.macd_hist[i - 1]
-
-    side: Optional[str] = None
-    is_crossover = False
-
-    if htf_bias == "BULLISH":
-        ema_cross = allow_crossover and (p_ema20 <= p_ema50) and (c_ema20 > c_ema50)
-        ema_pull = (
-            (c_ema20 > c_ema50)
-            and (c_low <= c_ema20 + 0.35 * c_atr)
-            and (c_close > c_ema20)
-            and (c_close > c_open)
-        )
-        macd_ok = (c_macd > 0) or (c_macd > p_macd)
-        rsi_hi = 66.0 if version == "v3" else 68.0
-        if (44.0 <= c_rsi <= rsi_hi) and macd_ok and (ema_cross or ema_pull):
-            side = "LONG"
-            is_crossover = ema_cross
-    else:
-        ema_cross = allow_crossover and (p_ema20 >= p_ema50) and (c_ema20 < c_ema50)
-        ema_pull = (
-            (c_ema20 < c_ema50)
-            and (c_high >= c_ema20 - 0.35 * c_atr)
-            and (c_close < c_ema20)
-            and (c_close < c_open)
-        )
-        macd_ok = (c_macd < 0) or (c_macd < p_macd)
-        rsi_lo = 34.0 if version == "v3" else 32.0
-        if (rsi_lo <= c_rsi <= 56.0) and macd_ok and (ema_cross or ema_pull):
-            side = "SHORT"
-            is_crossover = ema_cross
-
-    if side is None:
+    if atr_spike > 2.2 or prep.candle_range_pct[w].max() > 0.028 or w_swing > 0.048 or prep.atr_pct[i] > 0.015:
         return None
 
-    # Tính SL / TP1 / TP2 đúng theo từng phiên bản
-    if version == "v2":
-        atr_p = c_atr / max(c_close, 1e-10)
-        sl_p = min(max(2.0 * atr_p, 0.016), 0.032)
-        tp1_p = min(max(1.6 * atr_p, 0.014), 0.025)
-        tp2_p = min(max(3.4 * atr_p, 0.030), 0.055)
-        sl_price = c_close * (1.0 - sl_p) if side == "LONG" else c_close * (1.0 + sl_p)
-        tp1_price = c_close * (1.0 + tp1_p) if side == "LONG" else c_close * (1.0 - tp1_p)
-        tp2_price = c_close * (1.0 + tp2_p) if side == "LONG" else c_close * (1.0 - tp2_p)
-
-        score = 18.0
-        if side == "LONG":
-            if h_ema20 > h_ema20_prev:
-                score += 7.0
-            ema_gap = max(0.0, (h_ema20 - h_ema50) / max(h_ema50, 1e-10))
-        else:
-            if h_ema20 < h_ema20_prev:
-                score += 7.0
-            ema_gap = max(0.0, (h_ema50 - h_ema20) / max(h_ema50, 1e-10))
-        score += min(5.0, ema_gap * 500.0)
-        score += 18.0 if not is_crossover else 17.0
-        body_ratio = abs(c_close - c_open) / max(c_high - c_low, 1e-10)
-        score += min(7.0, body_ratio * 9.0)
-        if (side == "LONG" and c_macd > 0 and c_macd > p_macd) or (side == "SHORT" and c_macd < 0 and c_macd < p_macd):
-            score += 10.0
-        else:
-            score += 6.0
-        score += min(10.0, max(2.0, float(prep.vol_ratio[i]) * 6.5))
-        ideal_rsi = 54.0 if side == "LONG" else 46.0
-        score += max(2.0, 10.0 - abs(c_rsi - ideal_rsi) * 0.55)
-        score += 5.0 if 0.65 <= atr_spike <= 1.35 else (3.0 if atr_spike <= 1.75 else 1.0)
-        score += min(10.0, prep.legacy_priority_bonus)
-
-        if score < 58.0:
-            return None
-
-        return {
-            "symbol": prep.symbol,
-            "side": side,
-            "score": round(min(100.0, score), 1),
-            "market_regime": "TRENDING",
-            "entry_price": c_close,
-            "sl_price": sl_price,
-            "tp1_price": tp1_price,
-            "tp2_price": tp2_price,
-            "sl_pct_actual": sl_p,
-            "vol_scale_factor": 1.0,
-        }
-
-    sl_price, tp1_price, tp2_price, sl_p, tp1_p, tp2_p = calculate_sl_tp_levels(
-        side, c_close, c_atr, cfg
-    )
-
-    safe_atr = max(c_atr, 1e-10)
-    sl_dist = max(abs(c_close - sl_price), 1e-10)
-    ref3_idx = max(0, i - 3)
-    if side == "LONG":
-        ema20_ext = (c_close - c_ema20) / safe_atr
-        bar3_move = (c_close - prep.close[ref3_idx]) / safe_atr
+    c_close, c_open, c_high, c_low = prep.close[i], prep.open[i], prep.high[i], prep.low[i]
+    c_ema20, c_ema50, p_ema20, p_ema50 = prep.ema20[i], prep.ema50[i], prep.ema20[i - 1], prep.ema50[i - 1]
+    c_rsi, c_atr, c_macd, p_macd = prep.rsi[i], prep.atr[i], prep.macd_hist[i], prep.macd_hist[i - 1]
+    if bull:
+        side = "LONG"
+        is_crossover = p_ema20 <= p_ema50 and c_ema20 > c_ema50
+        pullback = c_ema20 > c_ema50 and c_low <= c_ema20 + 0.35 * c_atr and c_close > c_ema20 and c_close > c_open
+        ok = 44.0 <= c_rsi <= 68.0 and (c_macd > 0 or c_macd > p_macd)
     else:
-        ema20_ext = (c_ema20 - c_close) / safe_atr
-        bar3_move = (prep.close[ref3_idx] - c_close) / safe_atr
-
-    if ema20_ext > cfg.max_impulse_ext_atr or bar3_move > cfg.max_3bar_impulse_atr:
+        side = "SHORT"
+        is_crossover = p_ema20 >= p_ema50 and c_ema20 < c_ema50
+        pullback = c_ema20 < c_ema50 and c_high >= c_ema20 - 0.35 * c_atr and c_close < c_ema20 and c_close < c_open
+        ok = 32.0 <= c_rsi <= 56.0 and (c_macd < 0 or c_macd < p_macd)
+    if not ok or not (is_crossover or pullback):
         return None
 
-    has_pbd = False
-    if i >= 17:
-        imp_high = float(prep.high[i - 15 : i - 4].max())
-        imp_low = float(prep.low[i - 15 : i - 4].min())
-        con_high = float(prep.high[i - 5 : i].max())
-        con_low = float(prep.low[i - 5 : i].min())
-        prior_push = (imp_high - imp_low) / safe_atr
-        con_span = (con_high - con_low) / safe_atr
-        held = (con_low >= c_ema50 * 0.996) if side == "LONG" else (con_high <= c_ema50 * 1.004)
-        has_pbd = (prior_push >= 2.2) and (con_span <= 2.6) and held
+    atr_p = c_atr / max(c_close, 1e-10)
+    sl_p = min(max(2.0 * atr_p, 0.016), 0.032)
+    tp1_p = min(max(1.6 * atr_p, 0.014), 0.025)
+    tp2_p = min(max(3.4 * atr_p, 0.030), 0.055)
+    sl_price = c_close * (1.0 - sl_p) if side == "LONG" else c_close * (1.0 + sl_p)
+    tp1_price = c_close * (1.0 + tp1_p) if side == "LONG" else c_close * (1.0 - tp1_p)
+    tp2_price = c_close * (1.0 + tp2_p) if side == "LONG" else c_close * (1.0 - tp2_p)
 
-    vp = fast_volume_profile_arrays(
-        prep.low,
-        prep.high,
-        prep.volume,
-        end_inclusive_idx=i,
-        ref_price=c_close,
-        lookback_bars=cfg.vp_lookback_bars,
-        num_bins=cfg.vp_num_bins,
-        value_area_pct=cfg.vp_value_area_pct,
-    )
-    vp_bonus = 7.5
-    if cfg.enable_volume_profile and vp.get("valid", False):
-        poc = float(vp["poc"])
-        vah = float(vp["vah"])
-        val = float(vp["val"])
-        if side == "LONG":
-            if c_close < vah:
-                room_r = (vah - c_close) / sl_dist
-                bouncing_poc = abs(c_low - poc) <= 0.45 * safe_atr and c_close > poc
-                if room_r < cfg.vp_min_room_to_boundary_r and not bouncing_poc:
-                    return None
-            if (c_close >= vah and c_low <= vah + 0.55 * safe_atr) or abs(c_low - val) <= 0.60 * safe_atr or abs(c_low - poc) <= 0.45 * safe_atr:
-                vp_bonus = 13.0
-            elif val <= c_close <= poc:
-                vp_bonus = 10.5
-        else:
-            if c_close > val:
-                room_r = (c_close - val) / sl_dist
-                rejecting_poc = abs(c_high - poc) <= 0.45 * safe_atr and c_close < poc
-                if room_r < cfg.vp_min_room_to_boundary_r and not rejecting_poc:
-                    return None
-            if (c_close <= val and c_high >= val - 0.55 * safe_atr) or abs(c_high - vah) <= 0.60 * safe_atr or abs(c_high - poc) <= 0.45 * safe_atr:
-                vp_bonus = 13.0
-            elif poc <= c_close <= vah:
-                vp_bonus = 10.5
-
-    vol_scale, vol_heat = compute_vol_scale_factor(
-        float(prep.ewma_vol_ratio[i]),
-        atr_spike,
-        float(prep.h_ewma_vol_ratio[h_idx]),
-        cfg,
-    )
-
-    score = 17.0 if market_regime == "TRENDING" else 12.0
+    score = 18.0
     if side == "LONG":
         if h_ema20 > h_ema20_prev:
-            score += 5.0
+            score += 7.0
         ema_gap = max(0.0, (h_ema20 - h_ema50) / max(h_ema50, 1e-10))
     else:
         if h_ema20 < h_ema20_prev:
-            score += 5.0
+            score += 7.0
         ema_gap = max(0.0, (h_ema50 - h_ema20) / max(h_ema50, 1e-10))
-    adx_bonus = min(3.0, max(0.0, (float(prep.h_adx[h_idx]) - 18.0) * 0.2))
-    score += min(6.0, ema_gap * 250.0 + adx_bonus)
-
-    score += 16.0 if not is_crossover else 13.5
+    score += min(5.0, ema_gap * 500.0)
+    score += 18.0 if not is_crossover else 17.0
     body_ratio = abs(c_close - c_open) / max(c_high - c_low, 1e-10)
-    score += min(5.0, body_ratio * 6.8)
-    if has_pbd:
-        score += 3.0
-
-    score += min(13.0, vp_bonus)
-
+    score += min(7.0, body_ratio * 9.0)
     if (side == "LONG" and c_macd > 0 and c_macd > p_macd) or (side == "SHORT" and c_macd < 0 and c_macd < p_macd):
-        score += 8.0
+        score += 10.0
     else:
-        score += 5.0
-    score += min(7.0, max(1.5, float(prep.vol_ratio[i]) * 4.8))
+        score += 6.0
+    score += min(10.0, max(2.0, float(prep.vol_ratio[i]) * 6.5))
+    ideal_rsi = 54.0 if side == "LONG" else 46.0
+    score += max(2.0, 10.0 - abs(c_rsi - ideal_rsi) * 0.55)
+    score += 5.0 if 0.65 <= atr_spike <= 1.35 else (3.0 if atr_spike <= 1.75 else 1.0)
+    score += min(10.0, prep.legacy_priority_bonus)
 
-    ideal_rsi = 53.0 if side == "LONG" else 47.0
-    score += max(1.0, 6.5 - abs(c_rsi - ideal_rsi) * 0.35)
-    score += 3.5 if 0.65 <= vol_heat <= 1.25 else (2.0 if vol_heat <= 1.65 else 0.5)
-    dyn_struct_bonus = compute_dynamic_structure_bonus(
-        float(prep.ltf_ker[i]), float(prep.h_ker[h_idx]), float(prep.ltf_clean[i])
-    )
-    score += min(10.0, dyn_struct_bonus)
-
-    if score < cfg.min_signal_score:
+    if score < 58.0:
         return None
 
     return {
         "symbol": prep.symbol,
         "side": side,
         "score": round(min(100.0, score), 1),
-        "market_regime": market_regime,
+        "market_regime": "TRENDING",
         "entry_price": c_close,
         "sl_price": sl_price,
         "tp1_price": tp1_price,
         "tp2_price": tp2_price,
         "sl_pct_actual": sl_p,
-        "vol_scale_factor": vol_scale,
+        "vol_scale_factor": 1.0,
     }
 
 
@@ -772,16 +475,24 @@ def run_portfolio_backtest(
     eval_days: int,
     fee_pct: float = 0.0005,
     slippage_pct: float = 0.0002,
+    end_ts: Optional[int] = None,
+    entry_block: Optional[Callable[[PreparedSymbolArrays, int], bool]] = None,
+    signal_fn: Optional[Callable[[PreparedSymbolArrays, int], Optional[dict]]] = None,
 ) -> dict:
+    """
+    - `end_ts`      : chỉ chạy tới mốc này (để tách giai đoạn tối ưu và giai đoạn kiểm chứng).
+    - `entry_block` : trả về True thì không mở lệnh mới (bộ lọc phiên, lịch báo cáo).
+    - `signal_fn`   : thay nguồn tín hiệu (dùng để thử chiến lược khác trên cùng bộ máy quản lý vốn).
+    """
     ltf_ms = timeframe_to_ms(ltf_name)
     all_ts_sets = [set(p.ltf_ts.tolist()) for p in prepared_map.values()]
     merged_ts = sorted(set().union(*all_ts_sets))
     if not merged_ts:
         raise ValueError("Không có dữ liệu nến để chạy Backtest!")
 
-    max_ts = merged_ts[-1]
+    max_ts = min(merged_ts[-1], end_ts) if end_ts else merged_ts[-1]
     eval_start_ts = max_ts - eval_days * 86_400_000
-    timeline = [t for t in merged_ts if t >= eval_start_ts]
+    timeline = [t for t in merged_ts if eval_start_ts <= t <= max_ts]
 
     wallet_balance = float(initial_capital)
     open_positions: dict[str, SimPosition] = {}
@@ -840,6 +551,8 @@ def run_portfolio_backtest(
                         net_pnl_usdt=total_trade_pnl,
                         equity_return_pct=(total_trade_pnl / max(pos.equity_at_entry, 1e-6)),
                         hold_hours=(now_close_ms - pos.entry_ts) / 3_600_000.0,
+                        score=pos.score,
+                        setup=pos.setup,
                     )
                 )
                 to_close_syms.append((sym, total_trade_pnl))
@@ -889,6 +602,8 @@ def run_portfolio_backtest(
                         net_pnl_usdt=total_trade_pnl,
                         equity_return_pct=(total_trade_pnl / max(pos.equity_at_entry, 1e-6)),
                         hold_hours=(now_close_ms - pos.entry_ts) / 3_600_000.0,
+                        score=pos.score,
+                        setup=pos.setup,
                     )
                 )
                 to_close_syms.append((sym, total_trade_pnl))
@@ -958,7 +673,12 @@ def run_portfolio_backtest(
             idx = prep.ts_to_idx.get(ts)
             if idx is None:
                 continue
-            sig = evaluate_bar_signal(prep, idx, ltf_ms, cfg, version=version)
+            if entry_block is not None and entry_block(prep, now_close_ms):
+                continue
+            if signal_fn is not None:
+                sig = signal_fn(prep, idx)
+            else:
+                sig = evaluate_bar_signal(prep, idx, ltf_ms, cfg, version=version)
             if sig is not None:
                 candidates.append(sig)
 
@@ -1033,7 +753,7 @@ def run_portfolio_backtest(
             wallet_balance -= entry_cost
             used_margin += actual_margin
 
-            tp1_qty = round_step(total_qty * tp1_ratio, step)
+            tp1_qty = round_step(total_qty * cand.get("tp1_ratio", tp1_ratio), step)
             tp2_qty = round_step(total_qty - tp1_qty, step)
             if tp1_qty < min_amount or tp2_qty < min_amount or (tp1_qty * entry_px < min_notional) or (tp2_qty * entry_px < min_notional):
                 tp1_qty = 0.0
@@ -1059,6 +779,7 @@ def run_portfolio_backtest(
                 realized_pnl_so_far=-entry_cost,
                 equity_at_entry=eff_budget,
                 score=cand["score"],
+                setup=str(cand.get("setup", "")),
             )
 
     final_equity = equity_curve[-1] if equity_curve else wallet_balance
@@ -1097,6 +818,50 @@ def run_portfolio_backtest(
         "third_slot_activations": third_slot_activations,
         "trades": closed_trades,
     }
+
+
+def build_verdict(median_return_pct: float, prob_loss_pct: float, dd95_100_trades: float, dd95_full: float) -> str:
+    """Xét LỢI NHUẬN trước, sụt vốn sau: một hệ thống thua lỗ chậm không bao giờ được coi là an toàn."""
+    if median_return_pct <= 0:
+        return f"KHÔNG ĐẠT - HỆ THỐNG KHÔNG CÓ LÃI (lợi nhuận trung vị {median_return_pct:+.2f}%)"
+    if prob_loss_pct > 5.0:
+        return (
+            f"CHƯA CHỨNG MINH ĐƯỢC LỢI THẾ (xác suất lỗ {prob_loss_pct:.1f}% > 5%) "
+            f"-> Chưa nên chạy tiền thật, dù sụt vốn 95% là {dd95_full:.2f}%"
+        )
+    if dd95_100_trades <= 10.0 and dd95_full <= 15.0:
+        return "ĐẠT CHUẨN VÀNG PATRICK NILL (có lãi & 95% MaxDD <= 10%/Quý & <= 15% Toàn kỳ)"
+    if dd95_100_trades <= 15.0 and dd95_full <= 21.0:
+        return f"ĐẠT CHUẨN AN TOÀN GIỮ VỐN (95% MaxDD 100 lệnh = {dd95_100_trades:.2f}% | Toàn kỳ = {dd95_full:.2f}%)"
+    if dd95_100_trades <= 20.0:
+        return f"CHẤP NHẬN ĐƯỢC NHƯNG CẦN THẬN TRỌNG (95% MaxDD 100 lệnh = {dd95_100_trades:.2f}%)"
+    return "CẢNH BÁO RỦI RO CAO (> 20% MaxDD -> Nên giảm RISK_PER_TRADE_PCT!)"
+
+
+def make_entry_block(
+    cfg: MultiBotV3Config, calendar: EarningsCalendar
+) -> Callable[[PreparedSymbolArrays, int], bool]:
+    """Bộ lọc phiên + báo cáo cho backtest. Chỉ dùng ngày báo cáo thật (ngoài đời được công bố trước nhiều tuần)."""
+    blackout: dict[str, set] = {}
+
+    def blocked(prep: PreparedSymbolArrays, ts_ms: int) -> bool:
+        base = prep.symbol.split("/")[0]
+        if cfg.enable_session_filter and session_block_reason(
+            prep.meta.get("underlying_type", ""),
+            prep.asset_group,
+            ts_ms,
+            cfg.session_skip_open_minutes,
+            cfg.session_skip_close_minutes,
+        ):
+            return True
+        if not cfg.enable_earnings_filter or prep.asset_group != "TRADFI":
+            return False
+        if base not in blackout:
+            offsets = range(-cfg.earnings_days_before, cfg.earnings_days_after + 1)
+            blackout[base] = {d + timedelta(days=k) for d in calendar.actual_dates(base) for k in offsets}
+        return to_new_york(ts_ms).date() in blackout[base]
+
+    return blocked
 
 
 def run_monte_carlo_simulation(
@@ -1155,20 +920,16 @@ def run_monte_carlo_simulation(
     dd_95 = float(np.percentile(max_dd_per_sim, 95))
     dd_99 = float(np.percentile(max_dd_per_sim, 99))
 
-    if q_dd_95 <= 10.0 and dd_95 <= 15.0:
-        verdict = "ĐẠT CHUẨN VÀNG PATRICK NILL (95% MaxDD <= 10%/Quý & <= 15% Toàn kỳ)"
-    elif q_dd_95 <= 15.0 and dd_95 <= 21.0:
-        verdict = f"ĐẠT CHUẨN AN TOÀN GIỮ VỐN (95% MaxDD 100 lệnh = {q_dd_95:.2f}% <= 15% | Toàn kỳ = {dd_95:.2f}%)"
-    elif q_dd_95 <= 20.0:
-        verdict = f"CHẤP NHẬN ĐƯỢC NHƯNG CẦN THẬN TRỌNG (95% MaxDD 100 lệnh = {q_dd_95:.2f}%)"
-    else:
-        verdict = "CẢNH BÁO RỦI RO CAO (> 20% MaxDD -> Nên giảm RISK_PER_TRADE_PCT!)"
+    median_return = float(np.median(total_returns_pct))
+    prob_loss = float(np.mean(total_returns_pct <= 0) * 100.0)
+    verdict = build_verdict(median_return, prob_loss, q_dd_95, dd_95)
 
     return {
         "valid": True,
         "num_simulations": num_simulations,
         "horizon_trades": m_steps,
-        "median_return_pct": round(float(np.median(total_returns_pct)), 2),
+        "median_return_pct": round(median_return, 2),
+        "prob_loss_pct": round(prob_loss, 2),
         "p05_return_pct": round(float(np.percentile(total_returns_pct, 5)), 2),
         "p95_return_pct": round(float(np.percentile(total_returns_pct, 95)), 2),
         "median_final_equity": round(float(np.median(final_equities)), 2),
@@ -1247,6 +1008,12 @@ def print_comparison_report(
 
     print("-" * 108)
     if mc_v3.get("valid"):
+        rets = np.array([t.equity_return_pct for t in bt_v3["trades"]])
+        t_stat = float(rets.mean() / rets.std(ddof=1) * math.sqrt(len(rets))) if rets.std(ddof=1) > 0 else 0.0
+        print(
+            f"• Độ tin cậy của lợi thế v3   : t-stat = {t_stat:.2f} (cần >= 2) | "
+            f"Xác suất lỗ theo Monte Carlo = {mc_v3['prob_loss_pct']:.1f}%"
+        )
         print(f" >>> KẾT LUẬN ĐỘ AN TOÀN CHO VERSION 3: {mc_v3['verdict']}")
 
     if bt_v3["trades"]:
@@ -1310,12 +1077,38 @@ def main() -> None:
         action="store_true",
         help="Tải mới lại toàn bộ nến lịch sử từ Binance thay vì đọc từ cache",
     )
+    parser.add_argument(
+        "--end",
+        type=lambda s: datetime.strptime(s, "%Y-%m-%d").replace(tzinfo=timezone.utc),
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Kết thúc backtest tại ngày này, dùng để kiểm chứng trên giai đoạn chưa từng tối ưu",
+    )
+    parser.add_argument(
+        "--strategy",
+        choices=("swing", "pbd"),
+        default="swing",
+        help="swing = luật bot đang chạy | pbd = mô hình PBD 15m của Patrick Nill (chỉ để nghiên cứu)",
+    )
+    parser.add_argument(
+        "--symbols",
+        default="",
+        help="Thử trên các mã khác thay cho watchlist.txt, vd: --symbols SOL,BNB,XRP",
+    )
     args = parser.parse_args()
 
     cfg = MultiBotV3Config.from_env(require_credentials=False)
+    if args.symbols:
+        cfg.watchlist = [normalize_watchlist_entry(s) for s in args.symbols.split(",") if s.strip()]
+    end_ts = int(args.end.timestamp() * 1000) if args.end else None
+    days_since_end = math.ceil((time.time() * 1000 - end_ts) / 86_400_000) if end_ts else 0
     if args.risk_pct is not None:
         cfg.risk_per_trade_pct = float(args.risk_pct)
 
+    is_pbd = args.strategy == "pbd"
+    if is_pbd:
+        cfg.timeframe = "15m"
+        args.v3_only = True
     v3_ltf = cfg.timeframe.lower()
     v3_htf = cfg.htf_timeframe.lower()
     needed_tfs = [v3_ltf, v3_htf] if args.v3_only else ["15m", "1h", v3_ltf, v3_htf]
@@ -1327,7 +1120,7 @@ def main() -> None:
     data_bundle, markets_meta = mgr.load_or_fetch_dataset(
         watchlist=cfg.watchlist,
         timeframes=needed_tfs,
-        days=args.days,
+        days=args.days + days_since_end,
         warmup_days=warmup_days,
         refresh=args.refresh_data,
     )
@@ -1350,7 +1143,7 @@ def main() -> None:
             if len(tfs["15m"]) >= 80 and len(tfs["1h"]) >= 40
         }
         bt_v2 = run_portfolio_backtest(
-            prep_v2, "15m", cfg, version="v2", initial_capital=args.capital, eval_days=args.days
+            prep_v2, "15m", cfg, version="v2", initial_capital=args.capital, eval_days=args.days, end_ts=end_ts
         )
         mc_v2 = run_monte_carlo_simulation(
             bt_v2["trades"], initial_capital=args.capital, num_simulations=args.sims
@@ -1370,8 +1163,28 @@ def main() -> None:
         for sym, tfs in data_bundle.items()
         if len(tfs[v3_ltf]) >= 60 and len(tfs[v3_htf]) >= 30
     }
+    calendar = EarningsCalendar(cfg.earnings_cache_file, cfg.earnings_manual_file)
+    if cfg.enable_earnings_filter:
+        calendar.refresh_if_needed([p.symbol.split("/")[0] for p in prep_v3.values() if p.asset_group == "TRADFI"])
+    signal_fn = None
+    if is_pbd:
+        print("• Đang quét cấu trúc PBD trên khung 15m...")
+        pbd_signals = {sym: precompute_pbd_signals(p) for sym, p in prep_v3.items()}
+
+        def signal_fn(prep: PreparedSymbolArrays, idx: int) -> Optional[dict]:
+            sig = pbd_signals[prep.symbol].get(idx)
+            return {**sig, "symbol": prep.symbol} if sig else None
+
     bt_v3 = run_portfolio_backtest(
-        prep_v3, v3_ltf, cfg, version="v3", initial_capital=args.capital, eval_days=args.days
+        prep_v3,
+        v3_ltf,
+        cfg,
+        version="v3",
+        initial_capital=args.capital,
+        eval_days=args.days,
+        end_ts=end_ts,
+        entry_block=make_entry_block(cfg, calendar),
+        signal_fn=signal_fn,
     )
     mc_v3 = run_monte_carlo_simulation(
         bt_v3["trades"], initial_capital=args.capital, num_simulations=args.sims

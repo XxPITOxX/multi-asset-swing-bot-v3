@@ -1,12 +1,24 @@
+import copy
 import json
 import logging
+import os
 import time
+import uuid
+from decimal import ROUND_DOWN, Decimal
 from typing import Optional
 import ccxt
 import pandas as pd
 from config import MultiBotV3Config
 
 logger = logging.getLogger("multi_asset_swing_bot_v3")
+
+
+# Lệnh mở bị mất phản hồi: chờ tối đa bấy nhiêu giây để vị thế xuất hiện trước khi coi là không khớp
+PENDING_ENTRY_TIMEOUT_SECONDS = 180.0
+
+
+class EntryNotFilledError(RuntimeError):
+    """Lệnh mở vị thế chắc chắn không khớp (không có vị thế nào được tạo)."""
 
 
 DEFAULT_STREAK_GUARD = {
@@ -149,6 +161,20 @@ class MultiAssetFuturesClientV3:
 
     def round_amount(self, symbol: str, qty: float) -> float:
         return float(self.exchange.amount_to_precision(symbol, qty))
+
+    def amount_step(self, symbol: str) -> float:
+        precision = ((self.markets.get(symbol) or {}).get("precision") or {}).get("amount")
+        return float(precision or self.get_symbol_limits(symbol)[1])
+
+    def split_tp_quantities(self, symbol: str, total_qty: float) -> tuple[float, float]:
+        """
+        Chia TP1/TP2 bằng số thập phân chính xác để TP1 + TP2 LUÔN bằng đúng `total_qty`.
+        (Trừ bằng float cho ra 0.009 - 0.004 = 0.00499999..., bị cắt xuống 0.004 và để sót 0.001 trên sàn.)
+        """
+        step = Decimal(str(self.amount_step(symbol)))
+        total = Decimal(str(total_qty))
+        tp1 = (total * Decimal(str(self.cfg.tp1_close_ratio)) / step).to_integral_value(ROUND_DOWN) * step
+        return float(tp1), float(total - tp1)
 
     def round_price(self, symbol: str, price: float) -> float:
         return float(self.exchange.price_to_precision(symbol, price))
@@ -316,8 +342,7 @@ class MultiAssetFuturesClientV3:
                 "min_notional": min_notional,
             }
 
-        tp1_qty = self.round_amount(symbol, total_qty * self.cfg.tp1_close_ratio)
-        tp2_qty = self.round_amount(symbol, total_qty - tp1_qty)
+        tp1_qty, tp2_qty = self.split_tp_quantities(symbol, total_qty)
 
         can_split_tp = (
             tp1_qty >= min_amount
@@ -390,50 +415,30 @@ class MultiAssetFuturesClientV3:
         return active
 
     def fetch_symbol_open_orders(self, symbol: str) -> list[dict]:
-        regular_orders = []
-        trigger_orders = []
-        try:
-            regular_orders = self.exchange.fetch_open_orders(symbol)
-        except Exception:
-            pass
-        try:
-            trigger_orders = self.exchange.fetch_open_orders(
-                symbol, params={"trigger": True}
-            )
-        except Exception:
-            pass
+        """
+        Toàn bộ lệnh chờ (thường + trigger). Lỗi API được ném ra ngoài, KHÔNG trả về danh sách rỗng:
+        "không đọc được" khác hẳn "không có lệnh", nhầm hai thứ này sẽ làm bot đặt thêm SL thừa.
+        """
+        orders = self.exchange.fetch_open_orders(symbol)
+        orders = orders + self.exchange.fetch_open_orders(symbol, params={"trigger": True})
+        return list({str(o.get("id")): o for o in orders}.values())
 
-        seen = set()
-        merged = []
-        for o in regular_orders + trigger_orders:
-            oid = str(o.get("id"))
-            if oid not in seen:
-                seen.add(oid)
-                merged.append(o)
-        return merged
+    def _cancel_order(self, symbol: str, order: dict) -> bool:
+        oid = order.get("id")
+        is_trigger = bool(
+            order.get("triggerPrice") or order.get("stopPrice") or (order.get("info") or {}).get("algoId")
+        )
+        for params in ({"trigger": True}, {}) if is_trigger else ({},):
+            try:
+                self.exchange.cancel_order(oid, symbol, params=params)
+                return True
+            except Exception as exc:
+                last_exc = exc
+        logger.warning(f"[{symbol}] Không hủy được order {oid}: {last_exc}")
+        return False
 
     def cancel_symbol_orders(self, symbol: str) -> int:
-        cancelled = 0
-        for o in self.fetch_symbol_open_orders(symbol):
-            oid = o.get("id")
-            is_trig = bool(
-                o.get("triggerPrice")
-                or o.get("stopPrice")
-                or (o.get("info") or {}).get("algoId")
-            )
-            try:
-                if is_trig:
-                    self.exchange.cancel_order(oid, symbol, params={"trigger": True})
-                else:
-                    self.exchange.cancel_order(oid, symbol)
-                cancelled += 1
-            except Exception:
-                try:
-                    self.exchange.cancel_order(oid, symbol)
-                    cancelled += 1
-                except Exception as exc:
-                    logger.warning(f"[{symbol}] Không hủy được order {oid}: {exc}")
-        return cancelled
+        return sum(self._cancel_order(symbol, o) for o in self.fetch_symbol_open_orders(symbol))
 
     def _position_params(self, pos_side: str, is_reduce: bool) -> dict:
         params = {}
@@ -504,50 +509,13 @@ class MultiAssetFuturesClientV3:
             f"[{symbol}] Gửi lệnh {pos_side} {total_qty} (~{sizing['actual_notional_usdt']} USDT | "
             f"Margin ~{sizing['actual_margin_usdt']} USDT{risk_note}{cap_note} | Score={score})..."
         )
-        entry_order = self.exchange.create_order(
-            symbol=symbol,
-            type="market",
-            side=entry_order_side,
-            amount=total_qty,
-            price=None,
-            params=self._position_params(pos_side, is_reduce=False),
-        )
-        filled_price = float(entry_order.get("average") or entry_ref_price)
-
-        try:
-            sl_order = self.place_protective_trigger(symbol, "SL", pos_side, total_qty, sl_price)
-        except Exception as exc:
-            logger.error(f"[{symbol}] LỖI ĐẶT SL! Đóng khẩn cấp vị thế để bảo vệ vốn: {exc}")
-            close_side = "sell" if pos_side.upper() == "LONG" else "buy"
-            self.exchange.create_order(
-                symbol,
-                "market",
-                close_side,
-                total_qty,
-                None,
-                self._position_params(pos_side, is_reduce=True),
-            )
-            raise
-
-        tp_orders = []
-        if sizing["can_split_tp"] and sizing["tp1_qty"] > 0:
-            tp1_o = self.place_protective_trigger(
-                symbol, "TP", pos_side, sizing["tp1_qty"], tp1_price
-            )
-            tp2_o = self.place_protective_trigger(
-                symbol, "TP", pos_side, sizing["tp2_qty"], tp2_price
-            )
-            tp_orders = [tp1_o, tp2_o]
-        else:
-            tp2_o = self.place_protective_trigger(symbol, "TP", pos_side, total_qty, tp2_price)
-            tp_orders = [tp2_o]
-
-        full_state = self.load_full_state()
+        # Ghi kế hoạch TRƯỚC khi gửi lệnh: nếu mất phản hồi hoặc bot tắt giữa chừng, lần quét sau vẫn biết
+        # SL/TP cần có và tự đặt bù.
         sym_state = {
             "symbol": symbol,
             "side": pos_side.upper(),
-            "score": score,
-            "entry_price": filled_price,
+            "score": float(score),
+            "entry_price": float(entry_ref_price),
             "initial_qty": total_qty,
             "initial_margin_usdt": sizing["actual_margin_usdt"],
             "tp1_qty": sizing["tp1_qty"],
@@ -555,12 +523,35 @@ class MultiAssetFuturesClientV3:
             "sl_price": self.round_price(symbol, sl_price),
             "tp1_price": self.round_price(symbol, tp1_price),
             "tp2_price": self.round_price(symbol, tp2_price),
-            "sl_order_id": str(sl_order.get("id")),
             "breakeven_moved": False,
             "opened_at_ts": time.time(),
+            "entry_confirmed": False,
         }
-        full_state["positions"][symbol] = sym_state
-        self.save_full_state(full_state)
+        self._save_symbol_state(symbol, sym_state)
+
+        client_order_id = f"v3-{uuid.uuid4().hex[:28]}"
+        entry_order = self._submit_entry(symbol, entry_order_side, total_qty, pos_side, client_order_id)
+        filled_qty = float(entry_order.get("filled") or 0.0) or total_qty
+        sym_state["entry_price"] = float(entry_order.get("average") or entry_ref_price)
+        sym_state["entry_confirmed"] = True
+        if abs(filled_qty - total_qty) > self.amount_step(symbol) / 2:
+            self._apply_actual_quantity(symbol, sym_state, filled_qty)
+        self._save_symbol_state(symbol, sym_state)
+
+        try:
+            sl_order = self.place_protective_trigger(symbol, "SL", pos_side, filled_qty, sl_price)
+        except Exception as exc:
+            logger.error(f"[{symbol}] LỖI ĐẶT SL! Đóng khẩn cấp vị thế để bảo vệ vốn: {exc}")
+            self._close_market(symbol, pos_side, filled_qty)
+            raise
+
+        # SL đã có nên lỗi TP không nguy hiểm: ghi log, vòng quét sau sẽ tự đặt bù
+        tp_orders = []
+        for qty, price in self._planned_take_profits(sym_state, filled_qty):
+            try:
+                tp_orders.append(self.place_protective_trigger(symbol, "TP", pos_side, qty, price))
+            except Exception as exc:
+                logger.error(f"[{symbol}] Chưa đặt được TP {qty} @ {price} ({exc}) -> sẽ tự đặt bù ở lần quét sau.")
 
         return {
             "entry_order": entry_order,
@@ -570,85 +561,198 @@ class MultiAssetFuturesClientV3:
             "state": sym_state,
         }
 
+    def _submit_entry(
+        self, symbol: str, order_side: str, qty: float, pos_side: str, client_order_id: str
+    ) -> dict:
+        """
+        Gửi lệnh mở vị thế. Nếu sàn từ chối rõ ràng thì xóa kế hoạch đã lưu. Nếu mất phản hồi (timeout, lỗi mạng)
+        thì tra lại bằng mã lệnh riêng, không bao giờ gửi lại vì có thể bị mở gấp đôi.
+        """
+        params = self._position_params(pos_side, is_reduce=False)
+        params["newClientOrderId"] = client_order_id
+        try:
+            order = self.exchange.create_order(
+                symbol=symbol, type="market", side=order_side, amount=qty, price=None, params=params
+            )
+        except ccxt.OperationFailed as exc:  # gồm lỗi mạng, timeout, -1001/-1006/-1007
+            logger.warning(f"[{symbol}] Mất phản hồi khi mở lệnh ({type(exc).__name__}) -> tra lại trạng thái lệnh...")
+            order = self._lookup_entry(symbol, client_order_id)
+            if order is None:
+                raise  # Giữ kế hoạch đã lưu: nếu lệnh thật ra đã khớp, vòng quét sau sẽ nhận lại vị thế
+        except Exception:
+            self._delete_symbol_state(symbol)
+            raise
+
+        if order.get("status") in ("canceled", "rejected", "expired") and not float(order.get("filled") or 0.0):
+            self._delete_symbol_state(symbol)
+            raise EntryNotFilledError(f"[{symbol}] Lệnh mở không khớp (status={order.get('status')})")
+        return order
+
+    def _lookup_entry(self, symbol: str, client_order_id: str) -> Optional[dict]:
+        for attempt in range(3):
+            time.sleep(1.0 + attempt)
+            try:
+                return self.exchange.fetch_order(None, symbol, params={"origClientOrderId": client_order_id})
+            except Exception as exc:
+                logger.warning(f"[{symbol}] Tra lệnh lần {attempt + 1}/3 chưa được: {type(exc).__name__}")
+        return None
+
+    def _close_market(self, symbol: str, pos_side: str, qty: float) -> dict:
+        return self.exchange.create_order(
+            symbol=symbol,
+            type="market",
+            side="sell" if pos_side.upper() == "LONG" else "buy",
+            amount=self.round_amount(symbol, qty),
+            price=None,
+            params=self._position_params(pos_side, is_reduce=True),
+        )
+
+    def _apply_actual_quantity(self, symbol: str, sym_state: dict, qty: float) -> None:
+        """Chia lại TP theo khối lượng thật trên sàn (khi lệnh mở chỉ khớp một phần)."""
+        had_split = sym_state.get("tp1_qty", 0) > 0
+        tp1, tp2 = self.split_tp_quantities(symbol, qty) if had_split else (0.0, qty)
+        if tp1 < self.get_symbol_limits(symbol)[1]:
+            tp1, tp2 = 0.0, qty
+        sym_state.update(initial_qty=qty, tp1_qty=tp1, tp2_qty=tp2)
+
+    @staticmethod
+    def _tp1_is_done(sym_state: dict, current_qty: float) -> bool:
+        tp1_qty = float(sym_state.get("tp1_qty") or 0.0)
+        return tp1_qty > 0 and current_qty <= float(sym_state["initial_qty"]) - tp1_qty * 0.85
+
+    def _planned_take_profits(self, sym_state: dict, current_qty: float) -> list[tuple[float, float]]:
+        """Các lệnh TP phải có trên sàn để đóng HẾT đúng `current_qty`."""
+        tp1_qty = float(sym_state.get("tp1_qty") or 0.0)
+        if tp1_qty <= 0 or self._tp1_is_done(sym_state, current_qty):
+            return [(current_qty, float(sym_state["tp2_price"]))]
+        rest = float(Decimal(str(current_qty)) - Decimal(str(tp1_qty)))
+        return [(tp1_qty, float(sym_state["tp1_price"])), (rest, float(sym_state["tp2_price"]))]
+
+    @staticmethod
+    def _order_kind(order: dict) -> str:
+        info = order.get("info") or {}
+        raw = f"{order.get('type') or ''} {info.get('orderType') or ''} {info.get('type') or ''}".upper()
+        if "TAKE_PROFIT" in raw:
+            return "TP"
+        return "SL" if "STOP" in raw else ""
+
     def manage_position_protection(self, pos: dict, live_price: float) -> Optional[str]:
-        """Dời SL về Hòa Vốn khi TP1 khớp & tự bổ sung SL nếu vị thế trên sàn bị thiếu SL."""
+        """
+        Đối chiếu lệnh chờ trên sàn với kế hoạch, rồi sửa phần bị lệch:
+        dọn phần dư sau TP2, dời SL về hòa vốn sau TP1, đặt bù SL/TP bị thiếu.
+        """
         symbol = pos["symbol"]
         if symbol not in self.markets:
             return None
 
-        full_state = self.load_full_state()
-        positions_state = full_state["positions"]
-        sym_state = positions_state.get(symbol)
-        open_orders = self.fetch_symbol_open_orders(symbol)
+        try:
+            open_orders = self.fetch_symbol_open_orders(symbol)
+        except Exception as exc:
+            return f"[{symbol}] Không đọc được lệnh chờ ({type(exc).__name__}) -> giữ nguyên, kiểm tra lại lần quét sau."
 
+        sym_state = self.load_full_state()["positions"].get(symbol)
         pos_side = pos["side"].upper()
-        current_qty = pos["contracts"]
-        entry_price = pos["entry_price"]
-        close_side = "sell" if pos_side == "LONG" else "buy"
+        sign = 1 if pos_side == "LONG" else -1
+        qty = float(pos["contracts"])
+        step = self.amount_step(symbol)
+        if sym_state and sym_state.get("side") != pos_side:
+            sym_state = None
 
-        active_sl_orders = []
-        for o in open_orders:
-            otype = str(o.get("type") or "").upper()
-            oside = str(o.get("side") or "").lower()
-            raw_type = str(
-                (o.get("info") or {}).get("orderType")
-                or (o.get("info") or {}).get("type")
-                or ""
-            ).upper()
-            if oside == close_side and ("STOP" in otype or "STOP" in raw_type):
-                active_sl_orders.append(o)
+        if sym_state and not sym_state.get("entry_confirmed", True):
+            # Lệnh mở bị mất phản hồi nhưng thực tế đã khớp: nhận lại vị thế theo đúng kế hoạch
+            self._apply_actual_quantity(symbol, sym_state, qty)
+            sym_state["entry_price"] = float(pos["entry_price"])
+            sym_state["entry_confirmed"] = True
+            self._save_symbol_state(symbol, sym_state)
 
-        if (
-            sym_state
-            and not sym_state.get("breakeven_moved", False)
-            and sym_state.get("tp1_qty", 0) > 0
-            and current_qty <= (sym_state["initial_qty"] - sym_state["tp1_qty"] * 0.85)
-        ):
-            fee_buf = 0.0015
-            be_price = (
-                entry_price * (1.0 + fee_buf)
-                if pos_side == "LONG"
-                else entry_price * (1.0 - fee_buf)
-            )
-            px = live_price if live_price > 0 else entry_price
-            can_move = (pos_side == "LONG" and px > be_price) or (
-                pos_side == "SHORT" and px < be_price
-            )
-            if can_move:
-                for sl_o in active_sl_orders:
-                    oid = sl_o.get("id")
-                    try:
-                        self.exchange.cancel_order(oid, symbol, params={"trigger": True})
-                    except Exception:
-                        try:
-                            self.exchange.cancel_order(oid, symbol)
-                        except Exception:
-                            pass
+        close_side = "sell" if sign > 0 else "buy"
+        closing = [o for o in open_orders if str(o.get("side") or "").lower() == close_side]
+        sl_orders = [o for o in closing if self._order_kind(o) == "SL"]
+        tp_orders = [o for o in closing if self._order_kind(o) == "TP"]
+        price = live_price if live_price > 0 else float(pos["entry_price"])
 
-                new_sl = self.place_protective_trigger(symbol, "SL", pos_side, current_qty, be_price)
+        # 1. Phần dư còn sót sau khi TP1 + TP2 đều đã khớp
+        if sym_state:
+            planned_exit = float(sym_state.get("tp1_qty") or 0.0) + float(sym_state.get("tp2_qty") or 0.0)
+            leftover_limit = float(sym_state["initial_qty"]) - planned_exit + step / 2
+            if planned_exit > 0 and qty <= leftover_limit:
+                if not self._position_unchanged(symbol, qty):
+                    return None
+                self._close_market(symbol, pos_side, qty)
+                return f"[{symbol}] TP1 + TP2 đã khớp nhưng còn dư {qty} -> Đã đóng nốt theo giá thị trường."
+
+        # 2. Dời SL về hòa vốn: đặt SL mới TRƯỚC, hủy SL cũ SAU nên không có lúc nào thiếu SL
+        if sym_state and not sym_state.get("breakeven_moved", False) and self._tp1_is_done(sym_state, qty):
+            be_price = float(pos["entry_price"]) * (1.0 + sign * 0.0015)
+            if live_price > 0 and sign * (price - be_price) > 0:
+                self.place_protective_trigger(symbol, "SL", pos_side, qty, be_price)
                 sym_state["breakeven_moved"] = True
                 sym_state["sl_price"] = self.round_price(symbol, be_price)
-                sym_state["sl_order_id"] = str(new_sl.get("id"))
-                positions_state[symbol] = sym_state
-                self.save_full_state(full_state)
+                self._save_symbol_state(symbol, sym_state)
+                for old in sl_orders:
+                    self._cancel_order(symbol, old)
                 return (
-                    f"[{symbol}] TP1 đã khớp! Còn {current_qty} -> Đã dời SL về Hòa Vốn "
+                    f"[{symbol}] TP1 đã khớp! Còn {qty} -> Đã dời SL về Hòa Vốn "
                     f"({self.round_price(symbol, be_price)} USDT)."
                 )
 
-        if not active_sl_orders:
-            fallback_sl = (
-                entry_price * (1.0 - self.cfg.sl_pct)
-                if pos_side == "LONG"
-                else entry_price * (1.0 + self.cfg.sl_pct)
-            )
-            self.place_protective_trigger(symbol, "SL", pos_side, current_qty, fallback_sl)
+        # 3. SL thiếu hoặc không phủ hết vị thế
+        covered = max((float(o.get("amount") or 0.0) for o in sl_orders), default=0.0)
+        if covered < qty - step / 2:
+            if not self._position_unchanged(symbol, qty):
+                return None
+            planned_sl = float(sym_state["sl_price"]) if sym_state else 0.0
+            sl_price = planned_sl or float(pos["entry_price"]) * (1.0 - sign * self.cfg.sl_pct)
+            if live_price > 0 and sign * (price - sl_price) <= 0:
+                self._close_market(symbol, pos_side, qty)
+                return f"[{symbol}] Thiếu SL và giá đã vượt mức SL {sl_price} -> Đã đóng vị thế {qty}."
+            self.place_protective_trigger(symbol, "SL", pos_side, qty, sl_price)
+            for old in sl_orders:
+                self._cancel_order(symbol, old)
             return (
-                f"[{symbol}] Vị thế {pos_side} {current_qty} chưa có SL -> "
-                f"Đã tự động đặt SL tại {self.round_price(symbol, fallback_sl)} USDT."
+                f"[{symbol}] Vị thế {pos_side} {qty} thiếu SL -> "
+                f"Đã đặt SL tại {self.round_price(symbol, sl_price)} USDT."
             )
 
+        # 4. TP thiếu hoặc thiếu khối lượng
+        if sym_state:
+            return self._repair_take_profits(symbol, sym_state, pos_side, qty, price, tp_orders, step)
         return None
+
+    def _repair_take_profits(
+        self, symbol: str, sym_state: dict, pos_side: str, qty: float, price: float, tp_orders: list[dict], step: float
+    ) -> Optional[str]:
+        sign = 1 if pos_side == "LONG" else -1
+        missing = []
+        for want_qty, want_price in self._planned_take_profits(sym_state, qty):
+            have = sum(
+                (
+                    Decimal(str(o.get("amount") or 0.0))
+                    for o in tp_orders
+                    if abs(float(o.get("triggerPrice") or o.get("stopPrice") or 0.0) - want_price) <= want_price * 1e-5
+                ),
+                Decimal(0),
+            )
+            lack = float(Decimal(str(want_qty)) - have)
+            if lack > step / 2:
+                missing.append((lack, want_price))
+        if not missing or not self._position_unchanged(symbol, qty):
+            return None
+
+        done = []
+        for lack, want_price in missing:
+            if sign * (price - want_price) >= 0:
+                self._close_market(symbol, pos_side, lack)
+                done.append(f"{lack} đã qua mức {want_price} nên chốt ngay")
+            else:
+                self.place_protective_trigger(symbol, "TP", pos_side, lack, want_price)
+                done.append(f"{lack} @ {want_price}")
+        return f"[{symbol}] Thiếu TP -> Đã bù: {'; '.join(done)}."
+
+    def _position_unchanged(self, symbol: str, qty: float) -> bool:
+        """Đọc lại vị thế trước khi sửa, phòng khi SL/TP vừa khớp giữa hai lần gọi API."""
+        current = self.get_all_open_positions().get(symbol)
+        return current is not None and abs(float(current["contracts"]) - qty) < self.amount_step(symbol) / 2
 
     # -------------------------------------------------------------------------
     # [V3 - Nâng cấp 4] Cơ chế "Nghỉ lấy nhịp" (Streak Cooldown & Recovery Mode)
@@ -870,9 +974,17 @@ class MultiAssetFuturesClientV3:
                 continue
             if sym in positions_state:
                 sym_state = positions_state[sym]
-                n = self.cancel_symbol_orders(sym)
+                confirmed = sym_state.get("entry_confirmed", True)
+                age = time.time() - float(sym_state.get("opened_at_ts") or 0.0)
+                if not confirmed and age < PENDING_ENTRY_TIMEOUT_SECONDS:
+                    continue
+                try:
+                    n = self.cancel_symbol_orders(sym)
+                except Exception as exc:
+                    logger.warning(f"[{sym}] Chưa dọn được lệnh chờ ({type(exc).__name__}) -> thử lại lần quét sau.")
+                    continue
 
-                if track_outcomes:
+                if track_outcomes and confirmed:
                     outcome, pnl_val = self._detect_closed_trade_outcome(sym, sym_state)
                     pnl_note = f" (PnL={pnl_val:+.2f}$)" if abs(pnl_val) > 1e-6 else ""
                     streak_msg = self.record_trade_outcome(streak_guard, outcome, symbol=sym)
@@ -892,7 +1004,10 @@ class MultiAssetFuturesClientV3:
     def close_symbol_position(self, symbol: str) -> Optional[dict]:
         active = self.get_all_open_positions()
         pos = active.get(symbol)
-        self.cancel_symbol_orders(symbol)
+        try:
+            self.cancel_symbol_orders(symbol)
+        except Exception as exc:
+            logger.warning(f"[{symbol}] Không dọn được lệnh chờ ({exc}) -> vẫn tiếp tục đóng vị thế.")
 
         full_state = self.load_full_state()
         if symbol in full_state["positions"]:
@@ -902,15 +1017,7 @@ class MultiAssetFuturesClientV3:
         if not pos:
             return None
 
-        close_side = "sell" if pos["side"].upper() == "LONG" else "buy"
-        return self.exchange.create_order(
-            symbol=symbol,
-            type="market",
-            side=close_side,
-            amount=self.round_amount(symbol, pos["contracts"]),
-            price=None,
-            params=self._position_params(pos["side"], is_reduce=True),
-        )
+        return self._close_market(symbol, pos["side"], pos["contracts"])
 
     def close_all_portfolio_positions(self) -> list[str]:
         active = self.get_all_open_positions()
@@ -921,7 +1028,10 @@ class MultiAssetFuturesClientV3:
                 closed_syms.append(sym)
         for sym in self.valid_watchlist:
             if sym not in active:
-                self.cancel_symbol_orders(sym)
+                try:
+                    self.cancel_symbol_orders(sym)
+                except Exception as exc:
+                    logger.warning(f"[{sym}] Không dọn được lệnh chờ: {exc}")
 
         full_state = self.load_full_state()
         full_state["positions"] = {}
@@ -929,22 +1039,41 @@ class MultiAssetFuturesClientV3:
         return closed_syms
 
     def load_full_state(self) -> dict:
-        if not self.cfg.state_file.exists():
-            return {"positions": {}, "streak_guard": dict(DEFAULT_STREAK_GUARD)}
+        empty = {"positions": {}, "streak_guard": copy.deepcopy(DEFAULT_STREAK_GUARD)}
+        path = self.cfg.state_file
+        if not path.exists():
+            return empty
         try:
-            raw = json.loads(self.cfg.state_file.read_text(encoding="utf-8"))
-            if "positions" in raw and isinstance(raw["positions"], dict):
-                sg = dict(DEFAULT_STREAK_GUARD)
-                sg.update(raw.get("streak_guard") or {})
-                return {"positions": raw["positions"], "streak_guard": sg}
-            # Tương thích ngược nếu đọc file state định dạng cũ
-            return {"positions": raw if isinstance(raw, dict) else {}, "streak_guard": dict(DEFAULT_STREAK_GUARD)}
-        except Exception:
-            return {"positions": {}, "streak_guard": dict(DEFAULT_STREAK_GUARD)}
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("state phải là object JSON")
+        except ValueError as exc:
+            backup = path.with_suffix(".corrupt.json")
+            os.replace(path, backup)
+            logger.error(f"File trạng thái bị hỏng ({exc}) -> đã chuyển sang {backup.name} và bắt đầu trạng thái mới.")
+            return empty
+        if isinstance(raw.get("positions"), dict):
+            empty["streak_guard"].update(raw.get("streak_guard") or {})
+            return {"positions": raw["positions"], "streak_guard": empty["streak_guard"]}
+        # Tương thích ngược với file state định dạng cũ
+        return {"positions": raw, "streak_guard": empty["streak_guard"]}
 
     def save_full_state(self, data: dict) -> None:
+        """Ghi ra file tạm rồi thay thế, nên mất điện giữa chừng không làm hỏng trạng thái."""
         payload = {
             "positions": data.get("positions") or {},
-            "streak_guard": data.get("streak_guard") or dict(DEFAULT_STREAK_GUARD),
+            "streak_guard": data.get("streak_guard") or copy.deepcopy(DEFAULT_STREAK_GUARD),
         }
-        self.cfg.state_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp = self.cfg.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, self.cfg.state_file)
+
+    def _save_symbol_state(self, symbol: str, sym_state: dict) -> None:
+        full_state = self.load_full_state()
+        full_state["positions"][symbol] = sym_state
+        self.save_full_state(full_state)
+
+    def _delete_symbol_state(self, symbol: str) -> None:
+        full_state = self.load_full_state()
+        if full_state["positions"].pop(symbol, None) is not None:
+            self.save_full_state(full_state)

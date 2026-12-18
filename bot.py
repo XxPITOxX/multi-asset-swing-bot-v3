@@ -6,6 +6,7 @@ from pathlib import Path
 
 import ccxt
 from config import MultiBotV3Config, classify_asset_category
+from earnings_calendar import EarningsCalendar, entry_block_reason
 from exchange_client import DEFAULT_STREAK_GUARD, MultiAssetFuturesClientV3
 from strategy import AssetSignalPlan, calculate_sl_tp_levels, evaluate_asset_strategy
 
@@ -40,6 +41,47 @@ def normalize_symbol_input(raw: str, valid_watchlist: list[str]) -> str:
     return candidate
 
 
+def build_earnings_calendar(cfg: MultiBotV3Config) -> EarningsCalendar:
+    return EarningsCalendar(
+        cfg.earnings_cache_file, cfg.earnings_manual_file, cfg.earnings_days_before, cfg.earnings_days_after
+    )
+
+
+def get_underlying_type(client: MultiAssetFuturesClientV3, symbol: str) -> str:
+    info = (client.markets.get(symbol) or {}).get("info") or {}
+    utype = str(info.get("underlyingType") or "")
+    # Sàn demo vẫn gắn PREMARKET cho cổ phiếu đã niêm yết (vd SPCX, trên mainnet là EQUITY)
+    if utype == "PREMARKET" and info.get("contractType") == "TRADIFI_PERPETUAL":
+        return "EQUITY"
+    return utype
+
+
+def refresh_earnings(
+    client: MultiAssetFuturesClientV3, cfg: MultiBotV3Config, calendar: EarningsCalendar
+) -> None:
+    if cfg.enable_earnings_filter:
+        calendar.refresh_if_needed(
+            [
+                s.split("/")[0]
+                for s in client.valid_watchlist
+                if classify_asset_category(s, get_underlying_type(client, s)) == "TRADFI"
+            ]
+        )
+
+
+def plan_block_reason(
+    client: MultiAssetFuturesClientV3, cfg: MultiBotV3Config, calendar: EarningsCalendar, plan: AssetSignalPlan
+) -> str:
+    return entry_block_reason(
+        cfg,
+        calendar,
+        plan.symbol.split("/")[0],
+        get_underlying_type(client, plan.symbol),
+        plan.asset_group,
+        int(time.time() * 1000),
+    )
+
+
 def scan_all_watchlist(
     client: MultiAssetFuturesClientV3, cfg: MultiBotV3Config, logger: logging.Logger
 ) -> list[AssetSignalPlan]:
@@ -52,8 +94,9 @@ def scan_all_watchlist(
             df_ltf = client.fetch_ohlcv_df(sym, cfg.timeframe, limit=ltf_limit)
             df_htf = client.fetch_ohlcv_df(sym, cfg.htf_timeframe, limit=400)
             px = live_prices.get(sym, 0.0)
-            utype = str(((client.markets.get(sym) or {}).get("info") or {}).get("underlyingType") or "")
-            plan = evaluate_asset_strategy(sym, df_ltf, df_htf, px, cfg, underlying_type=utype)
+            plan = evaluate_asset_strategy(
+                sym, df_ltf, df_htf, px, cfg, underlying_type=get_underlying_type(client, sym)
+            )
             plans.append(plan)
         except Exception as exc:
             logger.warning(f"[{sym}] Bỏ qua lần quét này do lỗi dữ liệu: {exc}")
@@ -119,6 +162,9 @@ def print_portfolio_status(
     budget = client.compute_portfolio_budget(wallet, len(active_positions))
     streak = client.get_streak_guard_status()
     plans = scan_all_watchlist(client, cfg, logger)
+    calendar = build_earnings_calendar(cfg)
+    refresh_earnings(client, cfg, calendar)
+    blocked = {p.symbol: plan_block_reason(client, cfg, calendar, p) for p in plans}
 
     print("\n" + "=" * 108)
     print(f" MULTI-ASSET SWING BOT v3 (QUANT & PBD EDITION) - BẢNG ĐIỀU KHIỂN [{env_label}]")
@@ -209,17 +255,27 @@ def print_portfolio_status(
     else:
         print("• Hiện chưa có mã nào đồng thời vượt qua bộ lọc Regime, Volume Profile và ngưỡng Score tối ưu.")
 
+    if any(blocked.values()):
+        print("-" * 108)
+        print(" ĐANG TẠM KHÔNG MỞ LỆNH MỚI (bộ lọc phiên & lịch báo cáo):")
+        for sym, why in blocked.items():
+            if why:
+                print(f"  • {sym.split('/')[0]:<6}: {why}")
+
     print("-" * 108)
     print(f" VỊ THẾ ĐANG MỞ ({len(active_positions)}/{cfg.max_concurrent_positions} SLOTS):")
     if not active_positions:
         print("  • Không có vị thế nào đang mở.")
     else:
         for sym, pos in active_positions.items():
-            orders = client.fetch_symbol_open_orders(sym) if sym in client.markets else []
+            try:
+                order_count = str(len(client.fetch_symbol_open_orders(sym))) if sym in client.markets else "0"
+            except Exception as exc:
+                order_count = f"không đọc được ({type(exc).__name__})"
             print(
                 f"  • {sym:<15} | {pos['side']:<5} {pos['contracts']} @ {pos['entry_price']:.2f} USDT | "
                 f"Notional ~{pos['notional']:.2f} USDT | PnL: {pos['unrealized_pnl']:+.2f} USDT | "
-                f"Lệnh SL/TP chờ: {len(orders)}"
+                f"Lệnh SL/TP chờ: {order_count}"
             )
     print("=" * 108 + "\n")
 
@@ -316,7 +372,9 @@ def run_portfolio_loop(
             f"Tạm bỏ qua {len(init_info['skipped_symbols'])} mã chưa hỗ trợ trên [{env_label}]: {skipped_msg}"
         )
 
+    calendar = build_earnings_calendar(cfg)
     last_logged_candle_ts = None
+    last_block_log: dict[str, str] = {}
     symbol_cooldown_until: dict[str, float] = {}
     tradfi_agreement_cooldown_until: float = 0.0
 
@@ -339,7 +397,12 @@ def run_portfolio_loop(
                 pos_symbols = [s for s in active_positions if s in client.markets]
                 live_pos_prices = client.fetch_live_prices(pos_symbols) if pos_symbols else {}
                 for sym, pos in active_positions.items():
-                    msg = client.manage_position_protection(pos, live_pos_prices.get(sym, 0.0))
+                    # Lỗi ở một mã không được làm các vị thế còn lại mất bảo vệ
+                    try:
+                        msg = client.manage_position_protection(pos, live_pos_prices.get(sym, 0.0))
+                    except Exception as exc:
+                        logger.error(f"[{sym}] Lỗi khi kiểm tra SL/TP (thử lại lần quét sau): {exc}")
+                        continue
                     if msg:
                         logger.info(msg)
 
@@ -376,6 +439,7 @@ def run_portfolio_loop(
                 budget = client.compute_portfolio_budget(wallet, len(active_positions))
                 plans = scan_all_watchlist(client, cfg, logger)
 
+                refresh_earnings(client, cfg, calendar)
                 now_ts = time.time()
                 sym_sl_cd = streak.get("symbol_sl_cooldowns") or {}
                 candidates = [
@@ -390,6 +454,16 @@ def run_portfolio_loop(
                         and now_ts < tradfi_agreement_cooldown_until
                     )
                 ]
+
+                allowed = []
+                for cand in candidates:
+                    why = plan_block_reason(client, cfg, calendar, cand)
+                    if not why:
+                        allowed.append(cand)
+                    elif last_block_log.get(cand.symbol) != why:
+                        last_block_log[cand.symbol] = why
+                        logger.info(f"[{cand.symbol}] Có tín hiệu {cand.action} (Score={cand.score}) nhưng bỏ qua: {why}")
+                candidates = allowed
 
                 opened_this_round = 0
                 for cand in candidates:
@@ -459,6 +533,8 @@ def run_portfolio_loop(
                             logger.error(
                                 f"[{cand.symbol}] Không mở được lệnh ({err_str}) -> Tạm bỏ qua 5 phút và xét kèo tiếp theo."
                             )
+                        # Lệnh có thể đã khớp dù báo lỗi -> đọc lại vị thế thật trước khi xét kèo kế tiếp
+                        active_positions = client.get_all_open_positions()
                         continue
 
                     logger.info(
@@ -506,7 +582,7 @@ def main() -> None:
         "--test-order",
         nargs=2,
         metavar=("SYMBOL", "SIDE"),
-        help="Đặt thử 1 lệnh trên DEMO với cơ chế 1%% Risk + Vol-Scaling, vd: --test-order ETH long",
+        help="Đặt thử 1 lệnh trên DEMO với cơ chế đi vốn đều tay + Vol-Scaling, vd: --test-order ETH long",
     )
     parser.add_argument(
         "--close",

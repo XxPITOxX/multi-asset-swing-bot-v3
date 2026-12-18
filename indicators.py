@@ -134,97 +134,73 @@ def compute_candle_cleanliness(df: pd.DataFrame, period: int = 24) -> pd.Series:
     return body_ratio.rolling(period, min_periods=5).mean().clip(lower=0.0, upper=1.0).fillna(0.45)
 
 
-def compute_volume_profile(
-    df: pd.DataFrame,
+def compute_volume_profile_arrays(
+    lows_arr: np.ndarray,
+    highs_arr: np.ndarray,
+    vols_arr: np.ndarray,
+    end_inclusive_idx: int,
     ref_price: float,
-    lookback_bars: int = 480,
+    lookback_bars: int = 168,
     num_bins: int = 48,
     value_area_pct: float = 0.70,
 ) -> dict:
     """
-    Tính Rolling Volume Profile (POC, VAH, VAL) theo chuẩn Market Profile / Patrick Nill:
-    - Mặc định quét 480 nến 15m đã đóng (~5 ngày giao dịch = 1 tuần cấu trúc).
-    - Phân bổ volume của từng nến đều qua các mức giá nằm trong biên [low, high] của nến đó.
-    - Mở rộng từ POC ra hai phía trên/dưới theo phía có thanh khoản dày hơn cho đến khi đủ 70% tổng Volume.
+    Rolling Volume Profile (POC, VAH, VAL) trên các nến ĐÃ ĐÓNG kết thúc tại `end_inclusive_idx`:
+    - Volume mỗi nến chia đều qua các mức giá trong biên [low, high].
+    - Mở rộng từ POC về phía dày hơn cho tới khi đủ `value_area_pct` tổng volume.
     """
-    closed_df = df.iloc[:-1] if len(df) > 2 else df
-    window = closed_df.iloc[-lookback_bars:] if len(closed_df) > lookback_bars else closed_df
+    start_idx = max(0, end_inclusive_idx - lookback_bars + 1)
+    w_lows = lows_arr[start_idx : end_inclusive_idx + 1]
+    w_highs = highs_arr[start_idx : end_inclusive_idx + 1]
+    w_vols = vols_arr[start_idx : end_inclusive_idx + 1]
 
-    if window.empty:
-        return {
-            "valid": False,
-            "poc": ref_price,
-            "vah": ref_price,
-            "val": ref_price,
-            "va_width_pct": 0.0,
-            "price_zone": "UNKNOWN",
-        }
+    if len(w_lows) < 10:
+        return {"valid": False, "poc": ref_price, "vah": ref_price, "val": ref_price, "price_zone": "UNKNOWN"}
 
-    min_low = float(window["low"].min())
-    max_high = float(window["high"].max())
-    total_vol = float(window["volume"].sum())
-
+    min_low = float(w_lows.min())
+    max_high = float(w_highs.max())
+    total_vol = float(w_vols.sum())
     if max_high <= min_low or total_vol <= 0:
-        return {
-            "valid": False,
-            "poc": ref_price,
-            "vah": max_high,
-            "val": min_low,
-            "va_width_pct": 0.0,
-            "price_zone": "UNKNOWN",
-        }
+        return {"valid": False, "poc": ref_price, "vah": max_high, "val": min_low, "price_zone": "UNKNOWN"}
 
     edges = np.linspace(min_low, max_high, num_bins + 1)
     bin_lows = edges[:-1]
     bin_highs = edges[1:]
     bin_centers = 0.5 * (bin_lows + bin_highs)
 
-    lows = window["low"].to_numpy(dtype=float)[:, None]
-    highs = window["high"].to_numpy(dtype=float)[:, None]
-    vols = window["volume"].to_numpy(dtype=float)
-
-    # Mỗi nến đóng góp volume vào các bin giao cắt với [low, high] của nến đó
-    overlap = (highs >= bin_lows[None, :]) & (lows <= bin_highs[None, :])
+    overlap = (w_highs[:, None] >= bin_lows[None, :]) & (w_lows[:, None] <= bin_highs[None, :])
     counts = overlap.sum(axis=1)
-    # Trường hợp nến Doji biên độ cực hẹp lọt đúng điểm biên
     zero_mask = counts == 0
     if np.any(zero_mask):
-        nearest_idx = np.clip(
-            np.searchsorted(edges, lows[zero_mask, 0], side="right") - 1,
-            0,
-            num_bins - 1,
-        )
+        nearest_idx = np.clip(np.searchsorted(edges, w_lows[zero_mask], side="right") - 1, 0, num_bins - 1)
         overlap[zero_mask, nearest_idx] = True
         counts = overlap.sum(axis=1)
 
     weights = overlap / counts[:, None]
-    bin_vols = (weights * vols[:, None]).sum(axis=0)
+    bin_vols = (weights * w_vols[:, None]).sum(axis=0)
 
     poc_idx = int(np.argmax(bin_vols))
     poc_price = float(bin_centers[poc_idx])
 
     target_vol = float(bin_vols.sum()) * value_area_pct
     acc_vol = float(bin_vols[poc_idx])
-    low_idx = poc_idx
-    high_idx = poc_idx
+    low_i = poc_idx
+    high_i = poc_idx
 
-    while acc_vol < target_vol and (low_idx > 0 or high_idx < num_bins - 1):
-        up_vol = float(bin_vols[high_idx + 1]) if high_idx < num_bins - 1 else -1.0
-        dn_vol = float(bin_vols[low_idx - 1]) if low_idx > 0 else -1.0
-
-        if up_vol >= dn_vol and high_idx < num_bins - 1:
-            high_idx += 1
-            acc_vol += up_vol
-        elif low_idx > 0:
-            low_idx -= 1
-            acc_vol += dn_vol
+    while acc_vol < target_vol and (low_i > 0 or high_i < num_bins - 1):
+        up_v = float(bin_vols[high_i + 1]) if high_i < num_bins - 1 else -1.0
+        dn_v = float(bin_vols[low_i - 1]) if low_i > 0 else -1.0
+        if up_v >= dn_v and high_i < num_bins - 1:
+            high_i += 1
+            acc_vol += up_v
+        elif low_i > 0:
+            low_i -= 1
+            acc_vol += dn_v
         else:
             break
 
-    val_price = float(bin_lows[low_idx])
-    vah_price = float(bin_highs[high_idx])
-    va_width_pct = (vah_price - val_price) / max(poc_price, 1e-10)
-
+    val_price = float(bin_lows[low_i])
+    vah_price = float(bin_highs[high_i])
     if ref_price > vah_price:
         zone = "ABOVE_VAH"
     elif ref_price < val_price:
@@ -239,9 +215,6 @@ def compute_volume_profile(
         "poc": poc_price,
         "vah": vah_price,
         "val": val_price,
-        "profile_low": min_low,
-        "profile_high": max_high,
-        "va_width_pct": va_width_pct,
         "price_zone": zone,
     }
 
