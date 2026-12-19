@@ -68,4 +68,13 @@ Chỉ khoảng 1/3 số lệnh thắng, từng có 22 lệnh thua liên tiếp. 
 .\.venv\Scripts\python.exe backtest_montecarlo.py --strategy pbd --days 365
 ```
 
-Không chạy v3 và v4 cùng lúc trên một tài khoản. `deploy_oracle_vps.sh` và `handover_watcher.py` vẫn là bản dành cho v3.
+## Chạy trên VPS
+
+```bash
+bash deploy_oracle_vps.sh <nhánh>                 # cài hoặc cập nhật, không tự bật bot
+sudo systemctl enable --now multi-asset-bot-v4    # bật
+sudo systemctl stop multi-asset-bot-v4            # dừng
+tail -f ~/multi-asset-swing-bot-v4/bot.log        # xem log
+```
+
+Không chạy v3 và v4 cùng lúc trên một tài khoản. `handover_watcher.py` là công cụ cũ chuyển v2 sang v3.
