@@ -7,11 +7,14 @@ Mã không được phân công thì bot không mở lệnh mới (vị thế đ
 """
 CRYPTO_TREND = "crypto_trend"
 SWING = "swing"
+DIP_BUY = "dip_buy"
 
 
 def strategy_for(symbol: str, cfg) -> str:
     if symbol in cfg.crypto_trend_symbols:
         return CRYPTO_TREND
+    if symbol in cfg.dip_buy_symbols:
+        return DIP_BUY
     if symbol in cfg.swing_symbols:
         return SWING
     return ""

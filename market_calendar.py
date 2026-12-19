@@ -86,6 +86,14 @@ def to_new_york(ts_ms: int) -> datetime:
     return datetime.fromtimestamp(ts_ms / 1000.0, tz=timezone.utc).astimezone(NEW_YORK)
 
 
+def previous_session(day: date) -> date:
+    """Phiên Mỹ gần nhất TRƯỚC ngày `day`."""
+    day -= timedelta(days=1)
+    while day.weekday() >= 5 or day in us_market_holidays(day.year):
+        day -= timedelta(days=1)
+    return day
+
+
 def _minutes(t: time) -> int:
     return t.hour * 60 + t.minute
 

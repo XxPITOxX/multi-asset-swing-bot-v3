@@ -2,14 +2,17 @@ import argparse
 import logging
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import ccxt
 from config import MultiBotV3Config, classify_asset_category
+from daily_bars import DailyBars, WaitingForRetry
 from earnings_calendar import EarningsCalendar, entry_block_reason
 from exchange_client import DEFAULT_STREAK_GUARD, MultiAssetFuturesClientV3
-from strategies import CRYPTO_TREND, SWING, position_strategy, slot_block_reason, strategy_for
-from strategies import crypto_trend
+from market_calendar import previous_session, session_block_reason, to_new_york
+from strategies import CRYPTO_TREND, DIP_BUY, SWING, position_strategy, slot_block_reason, strategy_for
+from strategies import crypto_trend, dip_buy
 from strategy import AssetSignalPlan, calculate_sl_tp_levels, evaluate_asset_strategy
 
 
@@ -66,7 +69,7 @@ def refresh_earnings(
             [
                 s.split("/")[0]
                 for s in client.valid_watchlist
-                if s in cfg.swing_symbols
+                if s in cfg.swing_symbols + cfg.dip_buy_symbols
                 and classify_asset_category(s, get_underlying_type(client, s)) == "TRADFI"
             ]
         )
@@ -86,15 +89,27 @@ def plan_block_reason(
 
 
 def describe_assignment(symbols: list[str], cfg: MultiBotV3Config) -> str:
-    names = {CRYPTO_TREND: "CryptoTrend 4H", SWING: "Swing 1H", "": "Tạm ngừng mở lệnh"}
+    names = {CRYPTO_TREND: "CryptoTrend 4H", DIP_BUY: "DipBuy ngày", SWING: "Swing 1H", "": "Tạm ngừng mở lệnh"}
     groups: dict[str, list[str]] = {}
     for s in symbols:
         groups.setdefault(strategy_for(s, cfg), []).append(s.split("/")[0])
     return " | ".join(f"{label}: {', '.join(groups[k])}" for k, label in names.items() if k in groups)
 
 
+def scan_dip_buy(sym: str, live_price: float, cfg: MultiBotV3Config, daily: DailyBars, now_ms: int) -> AssetSignalPlan:
+    base = sym.split("/")[0]
+    plan = dip_buy.evaluate_live(sym, daily.closed_bars(base, now_ms), live_price, cfg, now_ms)
+    if plan.action != "LONG":
+        return plan
+    # Tín hiệu tính từ giá cổ phiếu thật nhưng mua trên Binance -> hai giá phải khớp nhau
+    spot = daily.spot_price(base)
+    if spot <= 0 or abs(live_price / spot - 1.0) > dip_buy.MAX_PRICE_GAP:
+        return replace(plan, action="HOLD", score=0.0, reason=f"Giá Binance {live_price:.2f} lệch giá thật {spot:.2f}")
+    return plan
+
+
 def scan_all_watchlist(
-    client: MultiAssetFuturesClientV3, cfg: MultiBotV3Config, logger: logging.Logger
+    client: MultiAssetFuturesClientV3, cfg: MultiBotV3Config, logger: logging.Logger, daily: DailyBars
 ) -> list[AssetSignalPlan]:
     """Chấm từng mã bằng đúng chiến lược được phân công. Mã không có chiến lược thì bỏ qua."""
     symbols = [s for s in client.valid_watchlist if strategy_for(s, cfg)]
@@ -109,6 +124,9 @@ def scan_all_watchlist(
                 px, now_ms = live_prices.get(sym, 0.0), int(time.time() * 1000)
                 plans.append(crypto_trend.evaluate_live(sym, df, px, cfg, now_ms=now_ms))
                 continue
+            if strategy_for(sym, cfg) == DIP_BUY:
+                plans.append(scan_dip_buy(sym, live_prices.get(sym, 0.0), cfg, daily, int(time.time() * 1000)))
+                continue
             df_ltf = client.fetch_ohlcv_df(sym, cfg.timeframe, limit=ltf_limit)
             df_htf = client.fetch_ohlcv_df(sym, cfg.htf_timeframe, limit=400)
             px = live_prices.get(sym, 0.0)
@@ -116,6 +134,8 @@ def scan_all_watchlist(
                 sym, df_ltf, df_htf, px, cfg, underlying_type=get_underlying_type(client, sym)
             )
             plans.append(plan)
+        except WaitingForRetry:
+            continue
         except Exception as exc:
             logger.warning(f"[{sym}] Bỏ qua lần quét này do lỗi dữ liệu: {exc}")
 
@@ -196,6 +216,26 @@ def print_trend_table(
             )
 
 
+def print_dip_table(client: MultiAssetFuturesClientV3, plans: list[AssetSignalPlan], budget: dict, blocked: dict) -> None:
+    print("-" * 108)
+    print(" DIPBUY NGÀY (mua khi phiên trước có IBS < 0.25 + RSI5 < 25 + trên SMA200; vào đầu phiên Mỹ kế tiếp)")
+    print("-" * 108)
+    print(f"{'Tài sản':<17} {'Giá':>11} {'SMA200':>11} {'IBS':>6} {'RSI5':>6} {'SL cách':>8} {'Phiên':>11} {'Tín hiệu':>9}")
+    for p in plans:
+        m = p.metrics
+        print(
+            f"{p.symbol:<17} {m['live_price']:>11} {m['sma']:>11.2f} {m['ibs']:>6.2f} {m['rsi']:>6.1f} "
+            f"{p.sl_pct_actual*100:>7.1f}% {m['bar_date']:>11} {p.action:>9}"
+        )
+        print(f"    {p.reason}")
+        if p.action != "HOLD":
+            dyn = client.compute_dynamic_trade_margin(p.symbol, budget, p.sl_pct_actual)
+            print(
+                f"    -> Margin ~{dyn['final_margin_usdt']:.2f}$ | Rủi ro ~{dyn['est_max_loss_usdt']:.2f}$ "
+                f"({dyn['est_max_loss_pct']:.2f}% ví) | SL={client.round_price(p.symbol, p.sl_price)} {blocked.get(p.symbol, '')}"
+            )
+
+
 def print_swing_table(
     client: MultiAssetFuturesClientV3,
     cfg: MultiBotV3Config,
@@ -267,7 +307,7 @@ def print_portfolio_status(
     active_positions = client.get_all_open_positions()
     budget = client.compute_portfolio_budget(wallet, len(active_positions))
     streak = client.get_streak_guard_status()
-    plans = scan_all_watchlist(client, cfg, logger)
+    plans = scan_all_watchlist(client, cfg, logger, DailyBars())
     calendar = build_earnings_calendar(cfg)
     refresh_earnings(client, cfg, calendar)
     blocked = {p.symbol: plan_block_reason(client, cfg, calendar, p) for p in plans}
@@ -332,6 +372,9 @@ def print_portfolio_status(
     swing_plans = [p for p in plans if p.strategy == SWING]
     if trend_plans:
         print_trend_table(client, trend_plans, budget, active_positions)
+    dip_plans = [p for p in plans if p.strategy == DIP_BUY]
+    if dip_plans:
+        print_dip_table(client, dip_plans, budget, blocked)
     if swing_plans:
         print_swing_table(client, cfg, swing_plans, active_positions, budget, streak, blocked)
 
@@ -388,6 +431,9 @@ def run_demo_test_order(
     streak = client.get_streak_guard_status()
 
     pos_side = side.upper()
+    if strategy_for(symbol, cfg) == DIP_BUY:
+        logger.error(f"--test-order chưa hỗ trợ mã DipBuy ({symbol}). Dùng BTC hoặc ETH.")
+        return
     is_trend = strategy_for(symbol, cfg) == CRYPTO_TREND
     if is_trend:
         df = client.fetch_ohlcv_df(symbol, crypto_trend.TIMEFRAME, limit=crypto_trend.FETCH_BARS)
@@ -458,6 +504,20 @@ def trail_open_position(
     return True, client.update_trailing_stop(pos, live_price, stop) or ""
 
 
+def manage_dip_position(
+    client: MultiAssetFuturesClientV3, pos: dict, sym_state: dict, daily: DailyBars, now_ms: int
+) -> str:
+    """Đóng vị thế DipBuy khi có tín hiệu ra, chỉ trong phiên chính Mỹ."""
+    if session_block_reason("EQUITY", "TRADFI", now_ms, 0, 0):
+        return ""
+    bars = daily.closed_bars(pos["symbol"].split("/")[0], now_ms)
+    entry_date = to_new_york(int(float(sym_state["opened_at_ts"]) * 1000)).date()
+    why = dip_buy.exit_reason(bars, entry_date)
+    if not why or not client.close_on_signal(pos):
+        return ""
+    return f"[{pos['symbol']}] DipBuy đóng vị thế: {why} | PnL tạm tính {pos.get('unrealized_pnl', 0.0):+.2f}$"
+
+
 def run_portfolio_loop(
     client: MultiAssetFuturesClientV3, cfg: MultiBotV3Config, logger: logging.Logger
 ) -> None:
@@ -476,6 +536,7 @@ def run_portfolio_loop(
         )
 
     calendar = build_earnings_calendar(cfg)
+    daily = DailyBars()
     last_logged_candle_ts = None
     last_block_log: dict[str, str] = {}
     symbol_cooldown_until: dict[str, float] = {}
@@ -529,15 +590,32 @@ def run_portfolio_loop(
                     if msg:
                         logger.info(msg)
 
+                # 2c. DipBuy: đóng khi giá hồi phục hoặc giữ quá lâu
+                for sym, pos in active_positions.items():
+                    sym_state = positions_state.get(sym)
+                    if not sym_state or position_strategy(sym_state) != DIP_BUY:
+                        continue
+                    # Đã giữ trong hôm nay thì không mua lại bằng tín hiệu của phiên trước
+                    entered_bar[sym] = dip_buy.bar_ts(previous_session(to_new_york(now_ms).date()))
+                    try:
+                        msg = manage_dip_position(client, pos, sym_state, daily, now_ms)
+                    except WaitingForRetry:
+                        continue
+                    except Exception as exc:
+                        logger.error(f"[{sym}] Chưa kiểm tra được tín hiệu đóng (SL vẫn giữ, sẽ thử lại): {exc}")
+                        continue
+                    if msg:
+                        logger.info(msg)
+
             # 3. Các chốt dừng: lỗ trong ngày (mọi chiến lược) và nghỉ sau chuỗi thua (chỉ Swing)
             wallet = client.fetch_futures_usdt_wallet()
-            daily = client.check_daily_loss_guard(wallet["wallet_total"])
-            if daily["just_tripped"]:
+            day_guard = client.check_daily_loss_guard(wallet["wallet_total"])
+            if day_guard["just_tripped"]:
                 logger.warning(
                     f"[DỪNG NGÀY] Tài sản {wallet['wallet_total']:.2f}$ đã giảm >= {cfg.max_daily_loss_pct*100:.1f}% so với "
-                    f"đầu ngày ({daily['start_equity']:.2f}$) -> Ngừng mở lệnh mới tới 00:00 UTC (7h sáng VN)."
+                    f"đầu ngày ({day_guard['start_equity']:.2f}$) -> Ngừng mở lệnh mới tới 00:00 UTC (7h sáng VN)."
                 )
-            if daily["blocked"]:
+            if day_guard["blocked"]:
                 time.sleep(cfg.poll_interval_seconds)
                 continue
             streak = client.get_streak_guard_status()
@@ -557,7 +635,7 @@ def run_portfolio_loop(
                 )
             else:
                 budget = client.compute_portfolio_budget(wallet, len(active_positions))
-                plans = scan_all_watchlist(client, cfg, logger)
+                plans = scan_all_watchlist(client, cfg, logger, daily)
 
                 refresh_earnings(client, cfg, calendar)
                 now_ts = time.time()
@@ -670,11 +748,10 @@ def run_portfolio_loop(
                         continue
 
                     entered_bar[cand.symbol] = cand.signal_bar_ts
-                    exits = (
-                        "SL bám 10 nến 4H, không TP"
-                        if cand.exit_mode == "trail"
-                        else f"TP1={res['state']['tp1_price']} | TP2={res['state']['tp2_price']}"
-                    )
+                    exits = {
+                        "trail": "SL bám 10 nến 4H, không TP",
+                        "signal": "SL cố định, đóng khi giá hồi phục hoặc sau 7 phiên",
+                    }.get(cand.exit_mode, f"TP1={res['state']['tp1_price']} | TP2={res['state']['tp2_price']}")
                     logger.info(
                         f"[{cand.symbol}] ĐÃ KHỚP {cand.action} {res['sizing']['total_qty']} | "
                         f"SL={res['state']['sl_price']} | {exits}"
@@ -691,9 +768,9 @@ def run_portfolio_loop(
                     if closed_ts != last_logged_candle_ts:
                         top3 = ", ".join(
                             f"{p.symbol.split('/')[0]}({p.market_regime}: {p.reason})"
-                            if p.strategy == CRYPTO_TREND
+                            if p.strategy != SWING
                             else f"{p.symbol.split('/')[0]}({p.market_regime}:{p.score})"
-                            for p in plans[:3]
+                            for p in plans[:6]
                         )
                         logger.info(
                             f"[QUÉT v4] Slot: {len(active_positions)}/{cfg.max_concurrent_positions} | "

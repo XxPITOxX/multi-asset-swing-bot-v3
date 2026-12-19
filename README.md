@@ -7,15 +7,22 @@ Bot giao dịch Binance USD-M Futures, chia theo module chiến lược. Chỉ d
 | Nhóm | Chiến lược | Trạng thái |
 |---|---|---|
 | BTC, ETH | `CryptoTrend` 4H | Đang bật |
-| Vàng, cổ phiếu, ETF | chưa có chiến lược đủ tốt | Tạm ngừng mở lệnh mới |
+| SPY, QQQ, NVDA, MU | `DipBuy` khung ngày | Đang thử trên demo |
+| Vàng và cổ phiếu khác | chưa có chiến lược đủ tốt | Tạm ngừng mở lệnh mới |
 | `Swing` 1H (luật v3) | giữ lại trong code | Tắt, bật bằng `SWING_SYMBOLS` |
 
 **CryptoTrend** (`strategies/crypto_trend.py`), đánh cả LONG và SHORT:
 - Vào: nến 4H đóng ngoài biên 20 nến trước, khối lượng > trung bình 20 nến, ADX(14) > 20.
 - SL ban đầu 2 x ATR(14). Không có TP: SL bám theo đáy/đỉnh 10 nến, chỉ dời theo chiều có lợi.
 
+**DipBuy** (`strategies/dip_buy.py`), chỉ LONG, tắt bằng cách để trống `DIP_BUY_SYMBOLS`:
+- Vào: phiên trước có IBS < 0.25, RSI(5) < 25, đóng cửa trên SMA(200). Mua lúc 10:00-10:30 New York phiên kế tiếp.
+- SL cố định 2 x ATR(14) ngày; SL xa hơn 10% giá thì bỏ qua. Không TP.
+- Ra (đầu phiên kế tiếp): đóng cửa trên đỉnh phiên trước, IBS > 0.8, hoặc đã giữ 7 phiên.
+- Nến ngày lấy từ Yahoo (`daily_bars.py`, API không chính thức). Yahoo lỗi thì không mở lệnh mới, SL vẫn nằm trên sàn.
+
 **Quản lý rủi ro chung**
-- 0.7% ví mỗi lệnh, tối đa 3 vị thế (CryptoTrend tối đa 2).
+- 0.7% ví mỗi lệnh, tối đa 4 vị thế (2 dành cho CryptoTrend, 2 cho DipBuy).
 - Cầu dao ngày (`risk_guard.py`): tài sản giảm 3% so với đầu ngày UTC (7h sáng VN) thì ngừng mở lệnh mới tới hết ngày. Vị thế đang mở vẫn giữ SL.
 - Nghỉ sau 2 lệnh thua chỉ áp dụng cho Swing.
 - Mỗi mã chỉ thuộc một chiến lược, vì sàn chỉ có một vị thế cho mỗi mã.

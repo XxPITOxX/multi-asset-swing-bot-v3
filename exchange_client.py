@@ -17,6 +17,7 @@ logger = logging.getLogger("multi_asset_swing_bot_v3")
 
 # Lệnh mở bị mất phản hồi: chờ tối đa bấy nhiêu giây để vị thế xuất hiện trước khi coi là không khớp
 PENDING_ENTRY_TIMEOUT_SECONDS = 180.0
+NO_TP_MODES = ("trail", "signal")  # vị thế không đặt TP trên sàn
 
 
 class EntryNotFilledError(RuntimeError):
@@ -486,14 +487,17 @@ class MultiAssetFuturesClientV3:
         exit_mode: str = "tp",
         signal_bar_ts: int = 0,
     ) -> dict:
-        """`exit_mode="trail"`: không đặt TP, vị thế chỉ ra bằng SL (được `update_trailing_stop` dời dần)."""
+        """
+        `exit_mode="trail"`: không đặt TP, vị thế chỉ ra bằng SL (được `update_trailing_stop` dời dần).
+        `exit_mode="signal"`: không đặt TP, SL cố định, chiến lược tự báo lúc đóng (`close_on_signal`).
+        """
         self._ensure_symbol_leverage_and_margin(symbol)
         self.cancel_symbol_orders(symbol)
 
         sizing = self.calculate_symbol_quantities(symbol, entry_ref_price, slot_margin_usdt)
         if not sizing["tradable"]:
             raise ValueError(f"[{symbol}] Không đủ điều kiện khối lượng: {sizing['reason']}")
-        if exit_mode == "trail":
+        if exit_mode in NO_TP_MODES:
             sizing = {**sizing, "tp1_qty": 0.0, "tp2_qty": 0.0, "can_split_tp": False}
 
         total_qty = sizing["total_qty"]
@@ -620,7 +624,7 @@ class MultiAssetFuturesClientV3:
 
     def _apply_actual_quantity(self, symbol: str, sym_state: dict, qty: float) -> None:
         """Chia lại TP theo khối lượng thật trên sàn (khi lệnh mở chỉ khớp một phần)."""
-        if sym_state.get("exit_mode") == "trail":
+        if sym_state.get("exit_mode") in NO_TP_MODES:
             sym_state.update(initial_qty=qty, tp1_qty=0.0, tp2_qty=0.0)
             return
         had_split = sym_state.get("tp1_qty", 0) > 0
@@ -636,7 +640,7 @@ class MultiAssetFuturesClientV3:
 
     def _planned_take_profits(self, sym_state: dict, current_qty: float) -> list[tuple[float, float]]:
         """Các lệnh TP phải có trên sàn để đóng HẾT đúng `current_qty`."""
-        if sym_state.get("exit_mode") == "trail":
+        if sym_state.get("exit_mode") in NO_TP_MODES:
             return []
         tp1_qty = float(sym_state.get("tp1_qty") or 0.0)
         if tp1_qty <= 0 or self._tp1_is_done(sym_state, current_qty):
@@ -767,6 +771,14 @@ class MultiAssetFuturesClientV3:
         for old in old_orders:
             self._cancel_order(symbol, old)
         return f"[{symbol}] Dời SL bám xu hướng: {old_stop} -> {new_stop}."
+
+    def close_on_signal(self, pos: dict) -> bool:
+        """Đóng vị thế theo tín hiệu. Giữ lại trạng thái để lần quét sau ghi kết quả và dọn SL như khi sàn tự đóng."""
+        symbol, qty = pos["symbol"], float(pos["contracts"])
+        if not self._position_unchanged(symbol, qty):
+            return False
+        self._close_market(symbol, pos["side"].upper(), qty)
+        return True
 
     def check_daily_loss_guard(self, equity: float, now_ts: Optional[float] = None) -> dict:
         """Cập nhật cầu dao lỗ ngày và lưu lại. Trả về kèm `blocked` và `just_tripped`."""

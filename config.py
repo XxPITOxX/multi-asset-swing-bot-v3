@@ -183,6 +183,7 @@ class MultiBotV3Config:
     # [V4] Phân công chiến lược (mỗi mã chỉ một chiến lược) & cầu dao lỗ ngày
     crypto_trend_symbols: list[str]
     crypto_trend_max_positions: int
+    dip_buy_symbols: list[str]
     swing_symbols: list[str]
     max_daily_loss_pct: float
 
@@ -200,12 +201,14 @@ class MultiBotV3Config:
         wl_path = BASE_DIR / wl_filename
         watchlist = load_watchlist_from_single_source(BASE_DIR)
 
-        max_pos = max(1, int(os.getenv("MAX_CONCURRENT_POSITIONS", "3")))
+        max_pos = max(1, int(os.getenv("MAX_CONCURRENT_POSITIONS", "4")))
         base_pos = min(max_pos, max(1, int(os.getenv("BASE_CONCURRENT_POSITIONS", "2"))))
 
         trend_symbols = _get_symbols("CRYPTO_TREND_SYMBOLS", "BTC,ETH")
         swing_symbols = _get_symbols("SWING_SYMBOLS", "")
-        both = set(trend_symbols) & set(swing_symbols)
+        dip_symbols = _get_symbols("DIP_BUY_SYMBOLS", "SPY,QQQ,NVDA,MU")
+        assigned = trend_symbols + dip_symbols + swing_symbols
+        both = {s for s in assigned if assigned.count(s) > 1}
         if both:
             raise ValueError(f"Mỗi mã chỉ được thuộc một chiến lược, đang bị trùng: {', '.join(sorted(both))}")
         max_daily_loss = float(os.getenv("MAX_DAILY_LOSS_PCT", "0.03"))
@@ -285,6 +288,7 @@ class MultiBotV3Config:
             earnings_cache_file=BASE_DIR / "earnings_cache.json",
             crypto_trend_symbols=trend_symbols,
             crypto_trend_max_positions=max(1, int(os.getenv("CRYPTO_TREND_MAX_POSITIONS", "2"))),
+            dip_buy_symbols=dip_symbols,
             swing_symbols=swing_symbols,
             max_daily_loss_pct=max_daily_loss,
             poll_interval_seconds=int(os.getenv("POLL_INTERVAL_SECONDS", "45")),

@@ -10,7 +10,7 @@ import backtest_montecarlo as bt
 import bot
 from config import MultiBotV3Config
 from risk_guard import is_blocked, update_daily_guard
-from strategies import CRYPTO_TREND, SWING, crypto_trend as ct, position_strategy, slot_block_reason, strategy_for
+from strategies import CRYPTO_TREND, DIP_BUY, SWING, crypto_trend as ct, position_strategy, slot_block_reason, strategy_for
 from test_orders import SYM, client, manage  # noqa: F401
 
 ETH = "ETH/USDT:USDT"
@@ -91,7 +91,8 @@ def test_no_trailing_before_first_bar_after_entry(df):
 # ---------------------------------------------------------------- phân công & slot
 def test_default_assignment(cfg):
     assert strategy_for(SYM, cfg) == strategy_for(ETH, cfg) == CRYPTO_TREND
-    for paused in ("XAU", "NVDA", "SPY", "SOL"):
+    assert all(strategy_for(f"{s}/USDT:USDT", cfg) == DIP_BUY for s in ("SPY", "QQQ", "NVDA", "MU"))
+    for paused in ("XAU", "TSLA", "SNDK", "SPCX", "SOL"):
         assert strategy_for(f"{paused}/USDT:USDT", cfg) == ""
 
 
@@ -105,10 +106,15 @@ def test_slots(cfg):
     trend, swing = {"strategy": CRYPTO_TREND}, {"strategy": SWING}
     assert position_strategy({"side": "LONG"}) == SWING  # vị thế từ bản cũ
     assert not slot_block_reason(CRYPTO_TREND, ["a", "b"], {"a": swing, "b": swing}, cfg)
-    assert slot_block_reason(CRYPTO_TREND, ["a", "b", "c"], {}, cfg)
+    assert cfg.max_concurrent_positions == 4
+    assert slot_block_reason(CRYPTO_TREND, ["a", "b", "c", "d"], {}, cfg)
     assert slot_block_reason(CRYPTO_TREND, ["a", "b"], {"a": trend, "b": trend}, cfg)
     assert not slot_block_reason(SWING, [], {}, cfg)
-    assert slot_block_reason(SWING, ["a"], {"a": swing}, cfg)  # chừa 2 slot cho BTC/ETH
+    dip = {"strategy": DIP_BUY}
+    assert not slot_block_reason(DIP_BUY, ["a"], {"a": dip}, cfg)
+    assert slot_block_reason(DIP_BUY, ["a", "b"], {"a": dip, "b": dip}, cfg)  # chừa 2 slot cho BTC/ETH
+    assert not slot_block_reason(CRYPTO_TREND, ["a", "b", "c"], {"a": dip, "b": dip, "c": trend}, cfg)
+    assert not slot_block_reason(DIP_BUY, ["a", "b", "c"], {"a": trend, "b": trend, "c": dip}, cfg)
 
 
 # ---------------------------------------------------------------- lệnh trên sàn giả lập
