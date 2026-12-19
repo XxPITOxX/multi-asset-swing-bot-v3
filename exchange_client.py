@@ -9,6 +9,8 @@ from typing import Optional
 import ccxt
 import pandas as pd
 from config import MultiBotV3Config
+from risk_guard import is_blocked, update_daily_guard
+from strategies import SWING, position_strategy
 
 logger = logging.getLogger("multi_asset_swing_bot_v3")
 
@@ -480,13 +482,19 @@ class MultiAssetFuturesClientV3:
         tp2_price: float,
         score: float = 0.0,
         sizing_meta: Optional[dict] = None,
+        strategy: str = SWING,
+        exit_mode: str = "tp",
+        signal_bar_ts: int = 0,
     ) -> dict:
+        """`exit_mode="trail"`: không đặt TP, vị thế chỉ ra bằng SL (được `update_trailing_stop` dời dần)."""
         self._ensure_symbol_leverage_and_margin(symbol)
         self.cancel_symbol_orders(symbol)
 
         sizing = self.calculate_symbol_quantities(symbol, entry_ref_price, slot_margin_usdt)
         if not sizing["tradable"]:
             raise ValueError(f"[{symbol}] Không đủ điều kiện khối lượng: {sizing['reason']}")
+        if exit_mode == "trail":
+            sizing = {**sizing, "tp1_qty": 0.0, "tp2_qty": 0.0, "can_split_tp": False}
 
         total_qty = sizing["total_qty"]
         entry_order_side = "buy" if pos_side.upper() == "LONG" else "sell"
@@ -524,12 +532,15 @@ class MultiAssetFuturesClientV3:
             "tp1_price": self.round_price(symbol, tp1_price),
             "tp2_price": self.round_price(symbol, tp2_price),
             "breakeven_moved": False,
+            "strategy": strategy,
+            "exit_mode": exit_mode,
+            "signal_bar_ts": int(signal_bar_ts),
             "opened_at_ts": time.time(),
             "entry_confirmed": False,
         }
         self._save_symbol_state(symbol, sym_state)
 
-        client_order_id = f"v3-{uuid.uuid4().hex[:28]}"
+        client_order_id = f"v4-{uuid.uuid4().hex[:28]}"
         entry_order = self._submit_entry(symbol, entry_order_side, total_qty, pos_side, client_order_id)
         filled_qty = float(entry_order.get("filled") or 0.0) or total_qty
         sym_state["entry_price"] = float(entry_order.get("average") or entry_ref_price)
@@ -609,6 +620,9 @@ class MultiAssetFuturesClientV3:
 
     def _apply_actual_quantity(self, symbol: str, sym_state: dict, qty: float) -> None:
         """Chia lại TP theo khối lượng thật trên sàn (khi lệnh mở chỉ khớp một phần)."""
+        if sym_state.get("exit_mode") == "trail":
+            sym_state.update(initial_qty=qty, tp1_qty=0.0, tp2_qty=0.0)
+            return
         had_split = sym_state.get("tp1_qty", 0) > 0
         tp1, tp2 = self.split_tp_quantities(symbol, qty) if had_split else (0.0, qty)
         if tp1 < self.get_symbol_limits(symbol)[1]:
@@ -622,6 +636,8 @@ class MultiAssetFuturesClientV3:
 
     def _planned_take_profits(self, sym_state: dict, current_qty: float) -> list[tuple[float, float]]:
         """Các lệnh TP phải có trên sàn để đóng HẾT đúng `current_qty`."""
+        if sym_state.get("exit_mode") == "trail":
+            return []
         tp1_qty = float(sym_state.get("tp1_qty") or 0.0)
         if tp1_qty <= 0 or self._tp1_is_done(sym_state, current_qty):
             return [(current_qty, float(sym_state["tp2_price"]))]
@@ -718,6 +734,52 @@ class MultiAssetFuturesClientV3:
         if sym_state:
             return self._repair_take_profits(symbol, sym_state, pos_side, qty, price, tp_orders, step)
         return None
+
+    def update_trailing_stop(self, pos: dict, live_price: float, new_stop: float) -> Optional[str]:
+        """
+        Dời SL theo chiều có lợi (không bao giờ nới). Đặt SL mới TRƯỚC, hủy SL cũ SAU. Nếu sàn từ chối SL mới thì
+        lỗi được ném ra, SL cũ vẫn còn nguyên và vòng quét sau thử lại.
+        """
+        symbol, pos_side, qty = pos["symbol"], pos["side"].upper(), float(pos["contracts"])
+        sym_state = self.load_full_state()["positions"].get(symbol)
+        if not sym_state or sym_state.get("exit_mode") != "trail" or sym_state.get("side") != pos_side:
+            return None
+        sign = 1 if pos_side == "LONG" else -1
+        old_stop = float(sym_state["sl_price"])
+        new_stop = self.round_price(symbol, new_stop)
+        if sign * (new_stop - old_stop) <= 0:
+            return None
+        close_side = "sell" if sign > 0 else "buy"
+        old_orders = [
+            o
+            for o in self.fetch_symbol_open_orders(symbol)
+            if str(o.get("side") or "").lower() == close_side and self._order_kind(o) == "SL"
+        ]
+        if not self._position_unchanged(symbol, qty):
+            raise RuntimeError("Vị thế vừa thay đổi, chờ lần quét sau để dời SL")
+        if live_price > 0 and sign * (live_price - new_stop) <= 0:
+            self._close_market(symbol, pos_side, qty)
+            return f"[{symbol}] Giá đã vượt mức SL bám {new_stop} -> Đã đóng vị thế {qty} theo thị trường."
+
+        self.place_protective_trigger(symbol, "SL", pos_side, qty, new_stop)
+        sym_state["sl_price"] = new_stop
+        self._save_symbol_state(symbol, sym_state)
+        for old in old_orders:
+            self._cancel_order(symbol, old)
+        return f"[{symbol}] Dời SL bám xu hướng: {old_stop} -> {new_stop}."
+
+    def check_daily_loss_guard(self, equity: float, now_ts: Optional[float] = None) -> dict:
+        """Cập nhật cầu dao lỗ ngày và lưu lại. Trả về kèm `blocked` và `just_tripped`."""
+        state = self.load_full_state()
+        before = state["daily_guard"]
+        limit = self.cfg.max_daily_loss_pct
+        after = update_daily_guard(before, equity, now_ts if now_ts is not None else time.time(), limit)
+        if after != before:
+            state["daily_guard"] = after
+            self.save_full_state(state)
+        blocked = is_blocked(after, limit)
+        was_blocked = before.get("day") == after["day"] and is_blocked(before, limit)
+        return {**after, "blocked": blocked, "just_tripped": blocked and not was_blocked}
 
     def _repair_take_profits(
         self, symbol: str, sym_state: dict, pos_side: str, qty: float, price: float, tp_orders: list[dict], step: float
@@ -987,7 +1049,12 @@ class MultiAssetFuturesClientV3:
                 if track_outcomes and confirmed:
                     outcome, pnl_val = self._detect_closed_trade_outcome(sym, sym_state)
                     pnl_note = f" (PnL={pnl_val:+.2f}$)" if abs(pnl_val) > 1e-6 else ""
-                    streak_msg = self.record_trade_outcome(streak_guard, outcome, symbol=sym)
+                    # Quy tắc nghỉ sau chuỗi thua chỉ áp dụng cho Swing. CryptoTrend thua ~2/3 số lệnh là bình thường.
+                    streak_msg = (
+                        self.record_trade_outcome(streak_guard, outcome, symbol=sym)
+                        if position_strategy(sym_state) == SWING
+                        else None
+                    )
                     streak_events.append(f"[{sym}] Vị thế đã đóng -> Kết quả: {outcome}{pnl_note}")
                     if streak_msg:
                         streak_events.append(streak_msg)
@@ -1039,7 +1106,7 @@ class MultiAssetFuturesClientV3:
         return closed_syms
 
     def load_full_state(self) -> dict:
-        empty = {"positions": {}, "streak_guard": copy.deepcopy(DEFAULT_STREAK_GUARD)}
+        empty = {"positions": {}, "streak_guard": copy.deepcopy(DEFAULT_STREAK_GUARD), "daily_guard": {}}
         path = self.cfg.state_file
         if not path.exists():
             return empty
@@ -1054,15 +1121,16 @@ class MultiAssetFuturesClientV3:
             return empty
         if isinstance(raw.get("positions"), dict):
             empty["streak_guard"].update(raw.get("streak_guard") or {})
-            return {"positions": raw["positions"], "streak_guard": empty["streak_guard"]}
+            return {**empty, "positions": raw["positions"], "daily_guard": raw.get("daily_guard") or {}}
         # Tương thích ngược với file state định dạng cũ
-        return {"positions": raw, "streak_guard": empty["streak_guard"]}
+        return {**empty, "positions": raw}
 
     def save_full_state(self, data: dict) -> None:
         """Ghi ra file tạm rồi thay thế, nên mất điện giữa chừng không làm hỏng trạng thái."""
         payload = {
             "positions": data.get("positions") or {},
             "streak_guard": data.get("streak_guard") or copy.deepcopy(DEFAULT_STREAK_GUARD),
+            "daily_guard": data.get("daily_guard") or {},
         }
         tmp = self.cfg.state_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")

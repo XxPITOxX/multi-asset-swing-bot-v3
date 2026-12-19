@@ -1,5 +1,5 @@
 """
-Bộ não tín hiệu DUY NHẤT của Bot v3.
+Luật vào lệnh DUY NHẤT của chiến lược Swing (v3). Phân công mã cho chiến lược nằm ở `strategies/`.
 
 `decide_signal()` được dùng chung bởi cả bot chạy thật (`evaluate_asset_strategy`) lẫn backtest
 (`backtest_montecarlo.evaluate_bar_signal`). Muốn đổi luật vào lệnh thì chỉ sửa ở đây: live và backtest
@@ -39,6 +39,9 @@ class AssetSignalPlan:
     tp1_pct_actual: float
     tp2_pct_actual: float
     metrics: dict
+    strategy: str = "swing"
+    exit_mode: str = "tp"    # "tp" = TP1/TP2 cố định, "trail" = không TP, SL bám giá
+    signal_bar_ts: int = 0
 
 
 def _timeframe_to_minutes(tf: str) -> float:
@@ -511,4 +514,5 @@ def evaluate_asset_strategy(
         tp1_pct_actual=d.tp1_pct,
         tp2_pct_actual=d.tp2_pct,
         metrics=metrics,
+        signal_bar_ts=int(a.ltf_ts[i]),
     )

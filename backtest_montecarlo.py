@@ -14,6 +14,8 @@ import pandas as pd
 from config import BASE_DIR, MultiBotV3Config, classify_asset_category, normalize_watchlist_entry
 from earnings_calendar import EarningsCalendar
 from market_calendar import session_block_reason, to_new_york
+from risk_guard import is_blocked, update_daily_guard
+from strategies import crypto_trend
 from pbd import precompute_pbd_signals
 from strategy import MIN_HTF_BARS, MIN_LTF_BARS, SymbolArrays, decide_signal
 
@@ -187,6 +189,28 @@ class HistoricalDataManager:
 
         return data_bundle, markets_meta
 
+    def load_funding(self, symbol: str, since_ms: int, refresh: bool = False) -> pd.Series:
+        """Funding thật (tỷ lệ theo notional), index = thời điểm thu. Dương: LONG trả, SHORT nhận."""
+        path = CACHE_DIR / f"{symbol.split('/')[0].upper()}_funding.csv"
+        rows: list[tuple[int, float]] = []
+        if path.exists() and not refresh:
+            old = pd.read_csv(path)
+            if len(old) and int(old["asked_since"].iloc[0]) <= since_ms:
+                rows = list(zip(old["timestamp"].astype(int), old["rate"].astype(float)))
+        asked = min(since_ms, int(old["asked_since"].iloc[0])) if rows else since_ms
+        cursor = rows[-1][0] + 1 if rows else since_ms
+        while True:
+            batch = self.exchange.fetch_funding_rate_history(symbol, since=cursor, limit=1000)
+            if not batch:
+                break
+            rows.extend((int(x["timestamp"]), float(x["fundingRate"])) for x in batch)
+            cursor = rows[-1][0] + 1
+            if len(batch) < 1000:
+                break
+        df = pd.DataFrame(rows, columns=["timestamp", "rate"]).drop_duplicates("timestamp")
+        df.assign(asked_since=asked).to_csv(path, index=False)
+        return df.set_index("timestamp")["rate"].sort_index()
+
     def _find_compatible_cache(self, base: str, timeframe: str, min_span_days: int) -> Optional[Path]:
         exact = CACHE_DIR / f"{base}_{timeframe}_{min_span_days}d.csv"
         if exact.exists():
@@ -323,6 +347,9 @@ class SimPosition:
     equity_at_entry: float
     score: float
     setup: str = ""
+    exit_mode: str = "tp"
+    signal_bar_ts: int = 0
+    risk_usdt: float = 0.0
 
 
 @dataclass
@@ -339,6 +366,7 @@ class ClosedTradeRecord:
     hold_hours: float
     score: float = 0.0
     setup: str = ""
+    r_multiple: float = 0.0
 
 
 def round_step(qty: float, step: float) -> float:
@@ -478,11 +506,18 @@ def run_portfolio_backtest(
     end_ts: Optional[int] = None,
     entry_block: Optional[Callable[[PreparedSymbolArrays, int], bool]] = None,
     signal_fn: Optional[Callable[[PreparedSymbolArrays, int], Optional[dict]]] = None,
+    trail_fn: Optional[Callable[[SimPosition, int], float]] = None,
+    funding: Optional[dict[str, pd.Series]] = None,
+    use_streak_guard: bool = True,
+    max_positions: Optional[int] = None,
 ) -> dict:
     """
     - `end_ts`      : chỉ chạy tới mốc này (để tách giai đoạn tối ưu và giai đoạn kiểm chứng).
     - `entry_block` : trả về True thì không mở lệnh mới (bộ lọc phiên, lịch báo cáo).
     - `signal_fn`   : thay nguồn tín hiệu (dùng để thử chiến lược khác trên cùng bộ máy quản lý vốn).
+    - `trail_fn`    : SL mới sau khi nến đóng, cho vị thế `exit_mode="trail"` (không có TP).
+    - `funding`     : lịch sử funding theo mã; không truyền thì KHÔNG tính funding.
+    - `use_streak_guard`, `max_positions`: luật nghỉ sau chuỗi thua và trần vị thế riêng của chiến lược.
     """
     ltf_ms = timeframe_to_ms(ltf_name)
     all_ts_sets = [set(p.ltf_ts.tolist()) for p in prepared_map.values()]
@@ -511,11 +546,28 @@ def run_portfolio_backtest(
     third_slot_activations = 0
 
     cost_rate = fee_pct + slippage_pct
+    streak_on = version == "v3" and cfg.enable_streak_guard and use_streak_guard
+    slot_cap = min(cfg.max_concurrent_positions, max_positions or cfg.max_concurrent_positions)
+    funding_paid = 0.0
+    funding_by_bar = {
+        sym: rates.groupby(rates.index // ltf_ms * ltf_ms).sum().to_dict() for sym, rates in (funding or {}).items()
+    }
+    daily_guard: dict = {}
+    daily_stop_days: set[str] = set()
     tp1_ratio = 0.50 if version == "v2" else cfg.tp1_close_ratio
     be_buf = 0.0012 if version == "v2" else 0.0015
 
     for ts in timeline:
         now_close_ms = ts + ltf_ms
+        if version == "v3":
+            floating = sum(
+                (prepared_map[s].open[k] - p.entry_price) * p.remaining_qty * (1 if p.side == "LONG" else -1)
+                for s, p in open_positions.items()
+                if (k := prepared_map[s].ts_to_idx.get(ts)) is not None
+            )
+            daily_guard = update_daily_guard(
+                daily_guard, wallet_balance + floating, ts / 1000.0, cfg.max_daily_loss_pct
+            )
 
         to_close_syms = []
         for sym, pos in list(open_positions.items()):
@@ -524,11 +576,21 @@ def run_portfolio_backtest(
             if idx is None:
                 continue
 
+            rate = funding_by_bar.get(sym, {}).get(ts, 0.0)
+            if rate and pos.entry_ts <= ts:
+                paid = rate * pos.remaining_qty * prep.open[idx] * (1 if pos.side == "LONG" else -1)
+                wallet_balance -= paid
+                funding_paid += paid
+                pos.realized_pnl_so_far -= paid
+
             b_high = prep.high[idx]
             b_low = prep.low[idx]
 
             sl_hit = (b_low <= pos.sl_price) if pos.side == "LONG" else (b_high >= pos.sl_price)
             if sl_hit:
+                if pos.exit_mode == "trail":  # Giá mở nến nhảy qua SL thì khớp ở giá xấu hơn
+                    worse = min if pos.side == "LONG" else max
+                    pos.sl_price = worse(pos.sl_price, float(prep.open[idx]))
                 gross = (
                     (pos.sl_price - pos.entry_price) * pos.remaining_qty
                     if pos.side == "LONG"
@@ -538,7 +600,7 @@ def run_portfolio_backtest(
                 leg_pnl = gross - exit_cost
                 wallet_balance += leg_pnl
                 total_trade_pnl = pos.realized_pnl_so_far + leg_pnl
-                reason = "TP1+BE" if pos.tp1_hit else "SL"
+                reason = "TRAIL" if pos.exit_mode == "trail" else "TP1+BE" if pos.tp1_hit else "SL"
                 closed_trades.append(
                     ClosedTradeRecord(
                         symbol=sym,
@@ -555,7 +617,13 @@ def run_portfolio_backtest(
                         setup=pos.setup,
                     )
                 )
+                closed_trades[-1].r_multiple = total_trade_pnl / pos.risk_usdt if pos.risk_usdt else 0.0
                 to_close_syms.append((sym, total_trade_pnl))
+                continue
+
+            if pos.exit_mode == "trail":
+                if trail_fn is not None:
+                    pos.sl_price = trail_fn(pos, idx)
                 continue
 
             if not pos.tp1_hit and pos.tp1_qty > 0:
@@ -610,7 +678,7 @@ def run_portfolio_backtest(
 
         for sym, net_pnl in to_close_syms:
             del open_positions[sym]
-            if version == "v3" and cfg.enable_streak_guard:
+            if streak_on:
                 cutoff_ms = now_close_ms - 86_400_000
                 loss_timestamps_ms = [t for t in loss_timestamps_ms if t >= cutoff_ms]
                 if net_pnl > 0:
@@ -658,10 +726,19 @@ def run_portfolio_backtest(
             max_drawdown_pct = max(max_drawdown_pct, dd_pct)
         equity_curve.append(eq_close)
 
-        slots_left = cfg.max_concurrent_positions - len(open_positions)
+        if version == "v3":
+            # Bot thật kiểm tra liên tục, nên xét cả mức xấu nhất trong nến
+            daily_guard = update_daily_guard(daily_guard, eq_worst, ts / 1000.0, cfg.max_daily_loss_pct)
+            if is_blocked(daily_guard, cfg.max_daily_loss_pct):
+                daily_stop_days.add(daily_guard["day"])
+                next_day = pd.Timestamp(now_close_ms, unit="ms").strftime("%Y-%m-%d") != daily_guard["day"]
+                if not next_day:
+                    continue
+
+        slots_left = slot_cap - len(open_positions)
         if slots_left <= 0:
             continue
-        if version == "v3" and cfg.enable_streak_guard and now_close_ms < cooldown_until_ms:
+        if streak_on and now_close_ms < cooldown_until_ms:
             continue
 
         candidates = []
@@ -689,11 +766,12 @@ def run_portfolio_backtest(
 
         for cand in candidates:
             cur_open = len(open_positions)
-            if cur_open >= cfg.max_concurrent_positions:
+            if cur_open >= slot_cap:
                 break
 
             if (
                 version == "v3"
+                and cand.get("exit_mode") != "trail"
                 and cur_open >= cfg.base_concurrent_positions
                 and not (
                     cand.get("market_regime") == "TRENDING"
@@ -755,7 +833,7 @@ def run_portfolio_backtest(
 
             tp1_qty = round_step(total_qty * cand.get("tp1_ratio", tp1_ratio), step)
             tp2_qty = round_step(total_qty - tp1_qty, step)
-            if tp1_qty < min_amount or tp2_qty < min_amount or (tp1_qty * entry_px < min_notional) or (tp2_qty * entry_px < min_notional):
+            if cand.get("exit_mode") == "trail" or tp1_qty < min_amount or tp2_qty < min_amount or (tp1_qty * entry_px < min_notional) or (tp2_qty * entry_px < min_notional):
                 tp1_qty = 0.0
                 tp2_qty = total_qty
 
@@ -780,6 +858,9 @@ def run_portfolio_backtest(
                 equity_at_entry=eff_budget,
                 score=cand["score"],
                 setup=str(cand.get("setup", "")),
+                exit_mode=cand.get("exit_mode", "tp"),
+                signal_bar_ts=int(ts),
+                risk_usdt=abs(entry_px - cand["sl_price"]) * total_qty,
             )
 
     final_equity = equity_curve[-1] if equity_curve else wallet_balance
@@ -817,6 +898,9 @@ def run_portfolio_backtest(
         "streak_pauses_triggered": streak_pauses_triggered,
         "third_slot_activations": third_slot_activations,
         "trades": closed_trades,
+        "funding_paid": round(funding_paid, 2),
+        "daily_stop_days": len(daily_stop_days),
+        "equity_curve": equity_curve,
     }
 
 
@@ -1039,6 +1123,92 @@ def print_comparison_report(
     print("=" * 108 + "\n")
 
 
+def build_trend_backtest(
+    data: dict[str, pd.DataFrame],
+    metas: dict[str, dict],
+    cfg: MultiBotV3Config,
+    capital: float,
+    eval_days: int,
+    funding: Optional[dict[str, pd.Series]] = None,
+    end_ts: Optional[int] = None,
+    **kwargs,
+) -> dict:
+    """CryptoTrend trên bộ máy danh mục: dùng đúng `decide()` và luật dời SL của bot thật."""
+    prep = {
+        s: PreparedSymbolArrays(s, df, df, crypto_trend.TIMEFRAME, metas[s], cfg.ewma_lambda) for s, df in data.items()
+    }
+    arrays = {s: crypto_trend.TrendArrays(df) for s, df in data.items()}
+
+    def signal_fn(p: PreparedSymbolArrays, i: int) -> Optional[dict]:
+        a = arrays[p.symbol]
+        side = crypto_trend.decide(a, i).action
+        if side == "HOLD":
+            return None
+        price = float(a.close[i])
+        stop = crypto_trend.initial_stop(side, price, a.atr[i])
+        if not crypto_trend.stop_is_safe(price, stop, cfg.leverage):
+            return None
+        return {
+            "symbol": p.symbol, "side": side, "score": 100.0, "market_regime": "TRENDING", "entry_price": price,
+            "sl_price": stop, "tp1_price": 0.0, "tp2_price": 0.0, "sl_pct_actual": abs(price - stop) / price,
+            "vol_scale_factor": 1.0, "exit_mode": "trail", "setup": "TREND",
+        }  # fmt: skip
+
+    def trail_fn(pos: SimPosition, i: int) -> float:
+        a = arrays[pos.symbol]
+        # SL đã dời theo các nến trước nên chỉ cần mức của nến vừa đóng
+        return max(pos.sl_price, a.exit_low[i]) if pos.side == "LONG" else min(pos.sl_price, a.exit_high[i])
+
+    return run_portfolio_backtest(
+        prep, crypto_trend.TIMEFRAME, cfg, version="v3", initial_capital=capital, eval_days=eval_days, end_ts=end_ts,
+        signal_fn=signal_fn, trail_fn=trail_fn, funding=funding,
+        **{"use_streak_guard": False, "max_positions": cfg.crypto_trend_max_positions, **kwargs},
+    )  # fmt: skip
+
+
+def run_trend_backtest(cfg: MultiBotV3Config, args: argparse.Namespace) -> None:
+    symbols = cfg.watchlist if args.symbols else cfg.crypto_trend_symbols
+    end_ts = int(args.end.timestamp() * 1000) if args.end else None
+    days_since_end = math.ceil((time.time() * 1000 - end_ts) / 86_400_000) if end_ts else 0
+    mgr = HistoricalDataManager()
+    span = args.days + days_since_end
+    bundle, metas = mgr.load_or_fetch_dataset(symbols, [crypto_trend.TIMEFRAME], span, 70, args.refresh_data)
+    data = {s: tfs[crypto_trend.TIMEFRAME] for s, tfs in bundle.items()}
+    since = int(time.time() * 1000) - (span + 70) * 86_400_000
+    funding = {s: mgr.load_funding(s, since, args.refresh_data) for s in data}
+    res = build_trend_backtest(data, metas, cfg, args.capital, args.days, funding, end_ts)
+    mc = run_monte_carlo_simulation(res["trades"], initial_capital=args.capital, num_simulations=args.sims)
+    print_trend_report(args.days, cfg, res, mc)
+
+
+def print_trend_report(days: int, cfg: MultiBotV3Config, res: dict, mc: dict) -> None:
+    trades = res["trades"]
+    print("\n" + "=" * 100)
+    print(f" CRYPTOTREND 4H | {days} NGÀY | VỐN {res['initial_capital']:.0f} USDT | RỦI RO {cfg.risk_per_trade_pct*100:.2f}%/LỆNH")
+    print("=" * 100)
+    print("• Đã trừ phí 0.05% + trượt giá 0.02% mỗi chiều và funding thật của Binance")
+    print(f"• Vốn cuối     : {res['final_equity']:.2f} USDT ({res['net_return_pct']:+.2f}%) | Funding đã trả: {res['funding_paid']:+.2f} USDT")
+    print(f"• Số lệnh      : {res['total_trades']} | Thắng {res['win_rate_pct']:.1f}% | Profit Factor {res['profit_factor']:.2f} | Giữ TB {res['avg_hold_hours']:.0f} giờ")
+    print(f"• Sụt vốn lớn nhất: {res['max_drawdown_pct']:.2f}% | Chuỗi thua dài nhất: {res['max_hist_loss_streak']} | Ngày chạm cầu dao lỗ: {res['daily_stop_days']}")
+    if mc.get("valid"):
+        r = np.array([t.equity_return_pct for t in trades])
+        t_stat = float(r.mean() / r.std(ddof=1) * math.sqrt(len(r))) if r.std(ddof=1) > 0 else 0.0
+        print(f"• Độ tin cậy   : t-stat = {t_stat:.2f} (cần >= 2) | Xác suất lỗ theo Monte Carlo = {mc['prob_loss_pct']:.1f}%")
+        print(f"• Sụt vốn xấu 5% (Monte Carlo): {mc['p95_max_dd_pct']:.1f}%")
+        print(f" >>> KẾT LUẬN: {mc['verdict']}")
+    for label, key in (
+        ("Theo năm", lambda t: pd.to_datetime(t.entry_ts, unit="ms").strftime("%Y")),
+        ("Theo mã", lambda t: t.symbol.split("/")[0]),
+        ("Theo chiều", lambda t: t.side),
+    ):
+        groups: dict[str, list] = {}
+        for t in trades:
+            groups.setdefault(key(t), []).append(t)
+        parts = [f"{k}: {len(v)} lệnh ({sum(x.r_multiple for x in v):+.1f}R)" for k, v in sorted(groups.items())]
+        print(f"• {label:<12} : {' | '.join(parts)}")
+    print("=" * 100 + "\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Công cụ Backtest Lịch sử + Giả lập 10,000 kịch bản Monte Carlo (So sánh Bot v2 15m+1H vs Bot v3 1H+4H)"
@@ -1086,9 +1256,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--strategy",
-        choices=("swing", "pbd"),
-        default="swing",
-        help="swing = luật bot đang chạy | pbd = mô hình PBD 15m của Patrick Nill (chỉ để nghiên cứu)",
+        choices=("trend", "swing", "pbd"),
+        default="trend",
+        help="trend = CryptoTrend 4H bot đang chạy | swing = luật 1H cũ | pbd = mô hình PBD 15m của Patrick Nill (chỉ để nghiên cứu)",
     )
     parser.add_argument(
         "--symbols",
@@ -1100,6 +1270,9 @@ def main() -> None:
     cfg = MultiBotV3Config.from_env(require_credentials=False)
     if args.symbols:
         cfg.watchlist = [normalize_watchlist_entry(s) for s in args.symbols.split(",") if s.strip()]
+    if args.strategy == "trend":
+        run_trend_backtest(cfg, args)
+        return
     end_ts = int(args.end.timestamp() * 1000) if args.end else None
     days_since_end = math.ceil((time.time() * 1000 - end_ts) / 86_400_000) if end_ts else 0
     if args.risk_pct is not None:

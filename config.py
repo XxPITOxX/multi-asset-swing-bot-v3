@@ -87,6 +87,11 @@ def classify_asset_category(symbol: str, underlying_type: str = "") -> str:
     return "TRADFI" if base.isalpha() and len(base) <= 5 else "OTHER"
 
 
+def _get_symbols(key: str, default: str) -> list[str]:
+    raw = os.getenv(key, default).split("#", 1)[0].replace(",", " ").split()
+    return list(dict.fromkeys(normalize_watchlist_entry(s) for s in raw))
+
+
 @dataclass
 class MultiBotV3Config:
     api_key: str
@@ -175,6 +180,12 @@ class MultiBotV3Config:
     earnings_manual_file: Path
     earnings_cache_file: Path
 
+    # [V4] Phân công chiến lược (mỗi mã chỉ một chiến lược) & cầu dao lỗ ngày
+    crypto_trend_symbols: list[str]
+    crypto_trend_max_positions: int
+    swing_symbols: list[str]
+    max_daily_loss_pct: float
+
     poll_interval_seconds: int
     state_file: Path
 
@@ -191,6 +202,15 @@ class MultiBotV3Config:
 
         max_pos = max(1, int(os.getenv("MAX_CONCURRENT_POSITIONS", "3")))
         base_pos = min(max_pos, max(1, int(os.getenv("BASE_CONCURRENT_POSITIONS", "2"))))
+
+        trend_symbols = _get_symbols("CRYPTO_TREND_SYMBOLS", "BTC,ETH")
+        swing_symbols = _get_symbols("SWING_SYMBOLS", "")
+        both = set(trend_symbols) & set(swing_symbols)
+        if both:
+            raise ValueError(f"Mỗi mã chỉ được thuộc một chiến lược, đang bị trùng: {', '.join(sorted(both))}")
+        max_daily_loss = float(os.getenv("MAX_DAILY_LOSS_PCT", "0.03"))
+        if not 0 <= max_daily_loss < 1:
+            raise ValueError("MAX_DAILY_LOSS_PCT phải là số thập phân, vd 0.03 = 3% (0 = tắt)")
 
         return cls(
             api_key=api_key,
@@ -263,6 +283,10 @@ class MultiBotV3Config:
             earnings_days_after=max(0, int(os.getenv("EARNINGS_DAYS_AFTER", "1"))),
             earnings_manual_file=BASE_DIR / "earnings_dates.txt",
             earnings_cache_file=BASE_DIR / "earnings_cache.json",
+            crypto_trend_symbols=trend_symbols,
+            crypto_trend_max_positions=max(1, int(os.getenv("CRYPTO_TREND_MAX_POSITIONS", "2"))),
+            swing_symbols=swing_symbols,
+            max_daily_loss_pct=max_daily_loss,
             poll_interval_seconds=int(os.getenv("POLL_INTERVAL_SECONDS", "45")),
             state_file=BASE_DIR / "portfolio_state.json",
         )
