@@ -6,7 +6,6 @@ Module chiến lược chỉ TRẢ VỀ tín hiệu; mọi lệnh đều do `exc
 Mã không được phân công thì bot không mở lệnh mới (vị thế đang có vẫn được giữ SL/TP).
 """
 CRYPTO_TREND = "crypto_trend"
-SWING = "swing"
 DIP_BUY = "dip_buy"
 
 
@@ -15,14 +14,12 @@ def strategy_for(symbol: str, cfg) -> str:
         return CRYPTO_TREND
     if symbol in cfg.dip_buy_symbols:
         return DIP_BUY
-    if symbol in cfg.swing_symbols:
-        return SWING
     return ""
 
 
 def position_strategy(sym_state: dict | None) -> str:
-    """Vị thế mở từ bản cũ không ghi chiến lược -> là lệnh swing."""
-    return (sym_state or {}).get("strategy") or SWING
+    """Chiến lược đã mở vị thế. Rỗng nếu không rõ (vị thế mở tay hoặc từ bản cũ): bot chỉ giữ SL."""
+    return (sym_state or {}).get("strategy") or ""
 
 
 def slot_block_reason(strategy: str, active_symbols, positions_state: dict, cfg) -> str:

@@ -17,7 +17,7 @@ import pandas as pd
 from config import MultiBotV3Config, classify_asset_category
 from indicators import compute_adx, compute_atr
 from strategies import CRYPTO_TREND
-from strategy import AssetSignalPlan, _timeframe_to_minutes, keep_closed_bars
+from strategies.base import AssetSignalPlan, keep_closed_bars
 
 TIMEFRAME = "4h"
 TF_MS = 4 * 3_600_000
@@ -109,7 +109,7 @@ def evaluate_live(
     signal = d.action
     stop = initial_stop(signal, price, a.atr[i]) if signal != "HOLD" else 0.0
 
-    age_min = (now_ms - int(a.ts[i])) / 60_000.0 - _timeframe_to_minutes(TIMEFRAME)
+    age_min = (now_ms - int(a.ts[i]) - TF_MS) / 60_000.0
     if signal != "HOLD" and age_min > cfg.max_signal_age_minutes:
         d = TrendDecision("HOLD", f"[TÍN HIỆU CŨ] {signal} đã {age_min:.0f} phút -> chờ nến 4H mới")
     elif signal != "HOLD" and not stop_is_safe(price, stop, cfg.leverage):
@@ -121,17 +121,10 @@ def evaluate_live(
         action=d.action,
         score=100.0 if d.action != "HOLD" else 0.0,
         reason=d.reason,
-        htf_bias="NEUTRAL",
         market_regime="TRENDING" if a.adx[i] > MIN_ADX else "SIDEWAYS",
-        vol_scale_factor=1.0,
-        vp_zone="",
         entry_price=price,
         sl_price=stop,
-        tp1_price=0.0,
-        tp2_price=0.0,
         sl_pct_actual=abs(price - stop) / price if stop else 0.0,
-        tp1_pct_actual=0.0,
-        tp2_pct_actual=0.0,
         metrics={
             "live_price": round(price, 2),
             "atr": float(a.atr[i]),

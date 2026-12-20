@@ -17,7 +17,7 @@ from config import MultiBotV3Config
 from indicators import compute_atr, compute_rsi
 from market_calendar import NEW_YORK, US_OPEN, to_new_york
 from strategies import DIP_BUY
-from strategy import AssetSignalPlan
+from strategies.base import AssetSignalPlan
 
 SMA_BARS = 200
 MAX_IBS = 0.25
@@ -98,17 +98,10 @@ def evaluate_live(
         action=action,
         score=round(90.0 + 10.0 * (MAX_IBS - float(last["ibs"])), 2) if action == "LONG" else 0.0,
         reason=reason,
-        htf_bias="NEUTRAL",
         market_regime="D1",
-        vol_scale_factor=1.0,
-        vp_zone="",
         entry_price=price,
         sl_price=price - distance,
-        tp1_price=0.0,
-        tp2_price=0.0,
         sl_pct_actual=sl_pct,
-        tp1_pct_actual=0.0,
-        tp2_pct_actual=0.0,
         metrics={
             "live_price": round(price, 2),
             "sma": float(last["sma"]),

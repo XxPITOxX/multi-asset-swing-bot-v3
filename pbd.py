@@ -224,5 +224,4 @@ def _build_signal(a, i, box, sign, setup, extreme, price, atr, p) -> Optional[di
         "tp1_ratio": p.tp1_ratio,
         "score": 80.0 + (5.0 if at_weekly_edge else 0.0) + min(5.0, reward_r),
         "market_regime": "TRENDING",
-        "vol_scale_factor": 1.0,
     }

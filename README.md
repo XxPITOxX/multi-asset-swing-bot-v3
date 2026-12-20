@@ -9,7 +9,6 @@ Bot giao dịch Binance USD-M Futures, chia theo module chiến lược. Chỉ d
 | BTC, ETH | `CryptoTrend` 4H | Đang bật |
 | SPY, QQQ, NVDA, MU | `DipBuy` khung ngày | Đang thử trên demo |
 | Vàng và cổ phiếu khác | chưa có chiến lược đủ tốt | Tạm ngừng mở lệnh mới |
-| `Swing` 1H (luật v3) | giữ lại trong code | Tắt, bật bằng `SWING_SYMBOLS` |
 
 **CryptoTrend** (`strategies/crypto_trend.py`), đánh cả LONG và SHORT:
 - Vào: nến 4H đóng ngoài biên 20 nến trước, khối lượng > trung bình 20 nến, ADX(14) > 20.
@@ -25,7 +24,6 @@ Bot giao dịch Binance USD-M Futures, chia theo module chiến lược. Chỉ d
 **Quản lý rủi ro chung**
 - 0.7% ví mỗi lệnh, tối đa 4 vị thế (2 dành cho CryptoTrend, 2 cho DipBuy).
 - Cầu dao ngày (`risk_guard.py`): tài sản giảm 3% so với đầu ngày UTC (7h sáng VN) thì ngừng mở lệnh mới tới hết ngày. Vị thế đang mở vẫn giữ SL.
-- Nghỉ sau 2 lệnh thua chỉ áp dụng cho Swing.
 - Mỗi mã chỉ thuộc một chiến lược, vì sàn chỉ có một vị thế cho mỗi mã.
 
 ## Kết quả kiểm chứng CryptoTrend (12/2026)
@@ -42,10 +40,11 @@ Chỉ khoảng 1/3 số lệnh thắng, từng có 22 lệnh thua liên tiếp. 
 
 Đã thử và loại: ORB vàng/cổ phiếu, RSI(2) H1, PBD 15m, Swing 1H (PF 0.94 - 0.97 trên dữ liệu chưa từng dùng).
 
+Luật Swing 1H (v3) nằm ở nhánh `main`, đã gỡ khỏi nhánh này.
+
 ## Cấu trúc code
 
-- `strategies/`: phân công mã (`__init__.py`) và luật CryptoTrend. Module chiến lược chỉ trả về tín hiệu, không gửi lệnh.
-- `strategy.py`: luật Swing 1H cũ.
+- `strategies/`: phân công mã (`__init__.py`), phần dùng chung (`base.py`), luật CryptoTrend và DipBuy. Module chiến lược chỉ trả về tín hiệu, không gửi lệnh.
 - `risk_guard.py`: cầu dao lỗ ngày.
 - `exchange_client.py`: nơi DUY NHẤT gửi lệnh; tự đối chiếu, đặt bù SL/TP và dời SL bám.
 - `market_calendar.py`, `earnings_calendar.py`: bộ lọc phiên và báo cáo.
@@ -60,9 +59,6 @@ Chỉ khoảng 1/3 số lệnh thắng, từng có 22 lệnh thua liên tiếp. 
 # Chạy vòng lặp tự động
 .\.venv\Scripts\python.exe bot.py
 
-# Reset thủ công trạng thái Nghỉ lấy nhịp (nếu cần khi test)
-.\.venv\Scripts\python.exe bot.py --reset-streak
-
 # Tra cứu nhanh danh sách mã Hàng hóa / Cổ phiếu TradFi / Crypto đang có trên Binance Futures
 .\.venv\Scripts\python.exe bot.py --discover
 .\.venv\Scripts\python.exe bot.py --discover tradfi
@@ -71,8 +67,7 @@ Chỉ khoảng 1/3 số lệnh thắng, từng có 22 lệnh thua liên tiếp. 
 .\.venv\Scripts\python.exe backtest_montecarlo.py --days 2500 --capital 10000
 .\.venv\Scripts\python.exe backtest_montecarlo.py --days 1400 --end 2023-12-31 --capital 10000
 
-# Backtest luật Swing 1H cũ / PBD (chỉ nghiên cứu)
-.\.venv\Scripts\python.exe backtest_montecarlo.py --strategy swing --v3-only --days 1095
+# Backtest PBD (chỉ nghiên cứu)
 .\.venv\Scripts\python.exe backtest_montecarlo.py --strategy pbd --days 365
 ```
 

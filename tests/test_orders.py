@@ -243,9 +243,8 @@ def test_unfilled_pending_entry_expires_without_counting_as_trade(client):
     st = client.load_full_state()
     st["positions"][SYM]["opened_at_ts"] = time.time() - 999
     client.save_full_state(st)
-    client.cleanup_closed_symbols_orders({})
-    st = client.load_full_state()
-    assert st["positions"] == {} and st["streak_guard"]["last_outcome"] is None
+    _, outcomes = client.cleanup_closed_symbols_orders({})
+    assert outcomes == [] and client.load_full_state()["positions"] == {}
 
 
 def test_partial_fill_resizes_protection(client):
@@ -269,10 +268,8 @@ def test_corrupt_state_is_backed_up(client, cfg):
     assert cfg.state_file.with_suffix(".corrupt.json").exists()
 
 
-def test_two_losses_in_24h_still_pause_trading(client):
-    sg = client.load_full_state()["streak_guard"]
-    client.record_trade_outcome(sg, "LOSS", SYM)
-    client.record_trade_outcome(sg, "LOSS", SYM)
-    client.save_full_state({"positions": {}, "streak_guard": json.loads(json.dumps(sg))})
-    st = client.get_streak_guard_status()
-    assert st["is_in_cooldown"] and 470 < st["cooldown_remaining_min"] <= 480
+def test_state_file_from_older_version_is_readable(client, cfg):
+    """Bản cũ còn ghi `streak_guard`: bỏ qua phần đó, giữ nguyên vị thế và cầu dao ngày."""
+    old = {"positions": {SYM: {"side": "LONG"}}, "streak_guard": {"consecutive_losses": 2}, "daily_guard": {"day": "x"}}
+    cfg.state_file.write_text(json.dumps(old), encoding="utf-8")
+    assert client.load_full_state() == {"positions": old["positions"], "daily_guard": {"day": "x"}}

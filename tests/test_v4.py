@@ -10,7 +10,8 @@ import backtest_montecarlo as bt
 import bot
 from config import MultiBotV3Config
 from risk_guard import is_blocked, update_daily_guard
-from strategies import CRYPTO_TREND, DIP_BUY, SWING, crypto_trend as ct, position_strategy, slot_block_reason, strategy_for
+from strategies import CRYPTO_TREND, DIP_BUY, crypto_trend as ct, position_strategy, slot_block_reason, strategy_for
+from strategies.base import keep_closed_bars
 from test_orders import SYM, client, manage  # noqa: F401
 
 ETH = "ETH/USDT:USDT"
@@ -88,6 +89,12 @@ def test_no_trailing_before_first_bar_after_entry(df):
     assert ct.trailing_stop(a, "LONG", 1.0, int(a.ts[-1])) == 1.0
 
 
+def test_only_closed_bars_are_used(df):
+    last = int(df.timestamp.iloc[9])
+    assert len(keep_closed_bars(df.iloc[:10], ct.TIMEFRAME, last + ct.TF_MS - 1)) == 9
+    assert len(keep_closed_bars(df.iloc[:10], ct.TIMEFRAME, last + ct.TF_MS)) == 10
+
+
 # ---------------------------------------------------------------- phân công & slot
 def test_default_assignment(cfg):
     assert strategy_for(SYM, cfg) == strategy_for(ETH, cfg) == CRYPTO_TREND
@@ -97,19 +104,18 @@ def test_default_assignment(cfg):
 
 
 def test_symbol_cannot_have_two_strategies(cfg, monkeypatch):
-    monkeypatch.setenv("SWING_SYMBOLS", "XAU, btc")
+    monkeypatch.setenv("DIP_BUY_SYMBOLS", "SPY, btc")
     with pytest.raises(ValueError, match="BTC"):
         MultiBotV3Config.from_env(require_credentials=False)
 
 
 def test_slots(cfg):
-    trend, swing = {"strategy": CRYPTO_TREND}, {"strategy": SWING}
-    assert position_strategy({"side": "LONG"}) == SWING  # vị thế từ bản cũ
-    assert not slot_block_reason(CRYPTO_TREND, ["a", "b"], {"a": swing, "b": swing}, cfg)
+    trend, unknown = {"strategy": CRYPTO_TREND}, {"side": "LONG"}
+    assert position_strategy(unknown) == ""  # vị thế mở tay
+    assert not slot_block_reason(CRYPTO_TREND, ["a", "b"], {"a": unknown, "b": unknown}, cfg)
     assert cfg.max_concurrent_positions == 4
     assert slot_block_reason(CRYPTO_TREND, ["a", "b", "c", "d"], {}, cfg)
     assert slot_block_reason(CRYPTO_TREND, ["a", "b"], {"a": trend, "b": trend}, cfg)
-    assert not slot_block_reason(SWING, [], {}, cfg)
     dip = {"strategy": DIP_BUY}
     assert not slot_block_reason(DIP_BUY, ["a"], {"a": dip}, cfg)
     assert slot_block_reason(DIP_BUY, ["a", "b"], {"a": dip, "b": dip}, cfg)  # chừa 2 slot cho BTC/ETH
@@ -185,19 +191,9 @@ def test_partial_fill_and_lost_reply_never_create_take_profit(client):
     assert ex.of("SL") == [(round(ex.qty, 3), 97.0)] and ex.of("TP") == []
 
 
-def test_swing_positions_are_never_trailed(client):
+def test_only_trend_positions_are_trailed(client):
     client.open_position_with_sl_tp(SYM, "LONG", 100.0, 0.18, 97.0, 103.0, 106.0)
     assert client.update_trailing_stop(pos_of(client), 110.0, 104.0) is None
-
-
-def test_trend_losses_do_not_trigger_streak_pause(client, monkeypatch):
-    monkeypatch.setattr(client, "_detect_closed_trade_outcome", lambda *a, **k: ("LOSS", -1.0))
-    for _ in range(4):
-        open_trend(client)
-        client.exchange.qty = 0
-        client.cleanup_closed_symbols_orders({})
-    st = client.get_streak_guard_status()
-    assert not st["is_in_cooldown"] and st["losses_total"] == 0 and not st["symbol_sl_cooldowns"]
 
 
 # ---------------------------------------------------------------- cầu dao lỗ ngày
@@ -334,3 +330,18 @@ def test_backtest_funding_sign(df, cfg):
     both = [(t, key(base)[k]) for k, t in key(res).items() if k in key(base) and t.hold_hours > 16]
     assert {t.side for t, _ in both} == {"LONG", "SHORT"}
     assert all((t.r_multiple < b.r_multiple) == (t.side == "LONG") for t, b in both)
+
+
+def trade(ret):
+    return bt.ClosedTradeRecord("X", "LONG", 0, 0, 1.0, "SL", 1.0, ret, ret, 1.0)
+
+
+def test_losing_system_never_passes_monte_carlo():
+    slow_bleed = [trade(-0.0002 if k % 2 else 0.0001) for k in range(200)]
+    res = bt.run_monte_carlo_simulation(slow_bleed, 500.0, num_simulations=500)
+    assert res["p95_max_dd_pct"] < 10 and res["verdict"].startswith("KHÔNG ĐẠT")
+
+
+def test_lucky_looking_system_is_flagged_as_unproven():
+    assert bt.build_verdict(5.0, 22.0, 8.0, 12.0).startswith("CHƯA CHỨNG MINH")
+    assert bt.build_verdict(30.0, 1.0, 8.0, 12.0).startswith("ĐẠT CHUẨN VÀNG")
