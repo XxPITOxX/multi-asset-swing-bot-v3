@@ -101,10 +101,10 @@ def scan_dip_buy(sym: str, live_price: float, cfg: MultiBotV3Config, daily: Dail
     plan = dip_buy.evaluate_live(sym, daily.closed_bars(base, now_ms), live_price, cfg, now_ms)
     if plan.action != "LONG":
         return plan
-    # Tín hiệu tính từ giá cổ phiếu thật nhưng mua trên Binance -> hai giá phải khớp nhau
+    # Giá hợp đồng đang giao dịch phải khớp giá chỉ số của thị trường gốc
     spot = daily.spot_price(base)
     if spot <= 0 or abs(live_price / spot - 1.0) > dip_buy.MAX_PRICE_GAP:
-        return replace(plan, action="HOLD", score=0.0, reason=f"Giá Binance {live_price:.2f} lệch giá thật {spot:.2f}")
+        return replace(plan, action="HOLD", score=0.0, reason=f"Giá Binance {live_price:.2f} lệch giá chỉ số {spot:.2f}")
     return plan
 
 

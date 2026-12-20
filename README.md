@@ -19,7 +19,8 @@ Bot giao dịch Binance USD-M Futures, chia theo module chiến lược. Chỉ d
 - Vào: phiên trước có IBS < 0.25, RSI(5) < 25, đóng cửa trên SMA(200). Mua lúc 10:00-10:30 New York phiên kế tiếp.
 - SL cố định 2 x ATR(14) ngày; SL xa hơn 10% giá thì bỏ qua. Không TP.
 - Ra (đầu phiên kế tiếp): đóng cửa trên đỉnh phiên trước, IBS > 0.8, hoặc đã giữ 7 phiên.
-- Nến ngày lấy từ Yahoo (`daily_bars.py`, API không chính thức). Yahoo lỗi thì không mở lệnh mới, SL vẫn nằm trên sàn.
+- Nến ngày gộp từ nến 30 phút Binance Futures, chỉ tính giờ mở cửa Mỹ (`daily_bars.py`). Binance lỗi thì không mở lệnh mới, SL vẫn nằm trên sàn.
+- Hợp đồng mới niêm yết từ 03-04/2026 nên các phiên trước đó đọc từ file cố định `daily_seed.csv`. Thêm mã mới: chạy lại `make_daily_seed.py` với đủ danh sách mã. Cổ phiếu chia tách: bot tự ngừng vào lệnh mã đó, phải xử lý lại dữ liệu bằng tay.
 
 **Quản lý rủi ro chung**
 - 0.7% ví mỗi lệnh, tối đa 4 vị thế (2 dành cho CryptoTrend, 2 cho DipBuy).

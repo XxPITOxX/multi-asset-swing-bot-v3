@@ -29,7 +29,7 @@ SL_ATR = 2.0
 MAX_STOP_PCT = 0.10
 MIN_BARS = 250
 ENTRY_WINDOW_MINUTES = 30  # chỉ vào trong 30 phút đầu tiên được phép, không đuổi theo giá
-MAX_PRICE_GAP = 0.015  # giá Binance lệch giá cổ phiếu thật quá mức này thì không vào
+MAX_PRICE_GAP = 0.015  # giá hợp đồng lệch giá chỉ số quá mức này thì không vào
 
 
 def add_indicators(bars: pd.DataFrame) -> pd.DataFrame:
