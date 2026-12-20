@@ -12,3 +12,6 @@ HANDOFF.md
 backtest_cache/
 backtest_results*.json
 
+hybrid_state.*
+hybrid_trades.jsonl
+hybrid_alerts.jsonl

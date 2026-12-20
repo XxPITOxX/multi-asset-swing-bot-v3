@@ -81,3 +81,15 @@ tail -f ~/multi-asset-swing-bot-v4/bot.log        # xem log
 ```
 
 Không chạy v3 và v4 cùng lúc trên một tài khoản. `handover_watcher.py` là công cụ cũ chuyển v2 sang v3.
+
+## Bot hybrid (đang phát triển, `hybrid_bot.py`)
+Người đọc chart và quyết định, bot lo khối lượng, SL/TP, khóa lỗ ngày và báo qua Telegram. Không chạy cùng lúc với `bot.py` trên một tài khoản.
+
+- `/long BTC sl 98500 [tp 101000] [risk 0.3]`: bot hiện kế hoạch, bấm xác nhận mới đặt lệnh.
+- Chốt 1/3 ở 1R rồi dời SL về hòa vốn (gồm phí), 1/3 ở 2R hoặc mốc tự chọn, phần còn lại theo SL đuổi 10 nến 15m.
+- Lệnh vào tay trên Binance được gắn SL (1,5 × ATR 15m, bóp lại nếu rủi ro quá 1%) và TP sau khoảng 3-6 giây.
+- Lỗ 3% trong ngày: đóng hết và đóng mọi lệnh mới tới 7h sáng VN, kể cả sau khi khởi động lại.
+- Bản tin đầu phiên lúc 20h30 VN các ngày trong tuần (20h00 khi Mỹ vào giờ mùa hè), hoặc gõ `/brief`: đỉnh/đáy hôm qua, phiên Á, phiên Âu, VAH/POC/VAL, VWAP, ATR. Mốc tính từ nến Binance thật, kể cả khi chạy demo.
+- Cảnh báo từ giờ bản tin tới 0h cho các mã đang chọn (nút 🔔, mặc định là 3 mã gợi ý trong bản tin). Im lặng: chạm vùng, Push. Có chuông: quét thanh khoản, Balance. Chạy lại trên 155 buổi tối: khoảng 14 tin/tối với 3 mã, 5 tin có chuông. Cảnh báo chỉ nhắc mở chart, chưa chứng minh được lợi thế.
+
+Cài đặt: điền `TELEGRAM_BOT_TOKEN`, chạy `python hybrid_bot.py --telegram-id`, điền `TELEGRAM_USER_ID`, rồi `python hybrid_bot.py`.
