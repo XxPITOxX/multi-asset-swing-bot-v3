@@ -43,9 +43,11 @@ class Alert:
     stops: tuple[tuple[str, str], ...] = ()  # (long/short, SL theo cấu trúc hoặc rỗng để bot tự tính) cho nút vào lệnh
 
 
-def order_buttons(base: str, stops: tuple[tuple[str, str], ...]) -> Optional[list]:
+def order_buttons(base: str, stops: tuple[tuple[str, str], ...], ts_ms: int = 0) -> Optional[list]:
+    """Nút vào lệnh. `ts_ms`: lúc phát hiện cảnh báo, để bot từ chối nút đã cũ."""
     names = {"long": "🟢 LONG", "short": "🔴 SHORT"}
-    return [[(f"{names[side]} {base}", f"trade:{side}:{base}:{sl}") for side, sl in stops]] if stops else None
+    when = f":{ts_ms // 1000}" if ts_ms else ""
+    return [[(f"{names[side]} {base}", f"trade:{side}:{base}:{sl}{when}") for side, sl in stops]] if stops else None
 
 
 def label(names: list[str]) -> str:
@@ -232,7 +234,7 @@ class Monitor:
             if now_ms - alert.ts > BAR_MS + (TOUCH_GRACE_MS if alert.kind == "touch" else 0):
                 continue  # chuyện cũ trước khi bot bật hoặc trước khi chọn mã này
             logger.info(alert.text.replace("\n", " | "))
-            self.send(alert.text, buttons=order_buttons(base, alert.stops), silent=not alert.loud, ttl=ALERT_TTL_SECONDS)
+            self.send(alert.text, buttons=order_buttons(base, alert.stops, alert.ts), silent=not alert.loud, ttl=ALERT_TTL_SECONDS)
             self._log(base, alert)
 
     def _load(self, base: str) -> np.ndarray:

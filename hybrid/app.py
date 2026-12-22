@@ -22,6 +22,7 @@ CLOSE_ALL, HELP, BRIEF = "🧯 Đóng hết", "❓ Trợ giúp", "📰 Bản tin
 WATCH = "🔔 Cảnh báo"
 MAX_DRIFT_R = 0.25  # giá chạy quá 1/4 R từ lúc xem kế hoạch thì phải xác nhận lại
 FEE_WARNING_R = 0.25
+STALE_ALERT_SECONDS = 15 * 60  # nút LONG/SHORT của cảnh báo cũ hơn mức này bị từ chối: setup thường đã chạy xong
 MIN_HINT_ATR = 0.5  # giá đã sát SL của cảnh báo thì SL đó quá ngắn, tính lại
 OUTAGE_ALERT_SECONDS = 30
 BRIEF_RETRY_SECONDS = 60
@@ -207,7 +208,16 @@ class App:
             else:
                 self.execute(job, data)
         elif action == "trade":
-            side, base, sl = arg.split(":")
+            side, base, sl, *when = arg.split(":")
+            born = float(when[0]) if when else msg.sent
+            age = time.time() - born
+            if born and age > STALE_ALERT_SECONDS:
+                self.tg.edit_buttons(msg.message_id, [])
+                self.tg.send(
+                    f"Cảnh báo {html.escape(base)} này đã {int(age // 60)} phút, setup có thể đã chạy xong. "
+                    f"Mở chart xem lại; vẫn muốn vào thì gõ <code>/{side} {html.escape(base)}</code>."
+                )
+                return
             self.propose(OrderRequest(side.upper(), base), float(sl) if sl else None)
         elif action == "watch":
             self.toggle_watch(arg, msg.message_id)
@@ -288,7 +298,7 @@ class App:
             lines.insert(2, f"<i>{note}</i>")
         q1, q2, rest = p.legs
         if q1:
-            lines.append(f"TP1 {f(p.tp1)} ({q1:g}), khớp xong SL về hòa vốn")
+            lines.append(f"TP1 {f(p.tp1)} ({q1:g}), khớp xong SL còn {self.cfg.tp1_stop_r:g}R, tới {self.cfg.breakeven_r:g}R thì hòa vốn")
         if q2:
             lines.append(f"TP2 {f(p.tp2)} ({q2:g})")
         if rest:

@@ -278,7 +278,7 @@ class HybridClient(MultiAssetFuturesClientV3):
         return {
             "symbol": symbol, "side": side, "entry": entry, "qty": qty, "init_qty": qty, "sl": sl, "sl_id": "",
             "r_dist": abs(entry - sl), "risk_usdt": qty * risk.loss_per_unit(entry, sl, self.h.fee_rate),
-            "legs": [], "custom_tp2": None, "be_done": False, "source": source, "opened_ts": time.time(),
+            "legs": [], "custom_tp2": None, "be_done": False, "risk_cut": False, "source": source, "opened_ts": time.time(),
             "confirmed": True,
         }  # fmt: skip
 
@@ -319,12 +319,49 @@ class HybridClient(MultiAssetFuturesClientV3):
                     leg.update(status="open", id="market")
                     notes.append(f"giá đã qua TP{leg['n']} nên chốt phần đó theo thị trường")
                 else:
-                    order = self.place_protective_trigger(st["symbol"], "TP", st["side"], leg["qty"], leg["price"])
+                    order = self._place_tp(st, leg)
                     leg.update(status="open", id=str(order.get("id")))
             except Exception as exc:
                 logger.warning(f"[{st['symbol']}] Chưa đặt được TP{leg['n']}: {exc}")
             self.save()
         return notes
+
+    def _place_tp(self, st: dict, leg: dict) -> dict:
+        """TP là lệnh LIMIT reduce-only: chỉ khớp ở đúng giá TP hoặc tốt hơn.
+        Lệnh TP kích hoạt theo mark price rồi khớp market từng trượt hơn 1 điểm trên SPY (sổ lệnh Binance rất mỏng)."""
+        symbol = st["symbol"]
+        params = self._position_params(st["side"], is_reduce=True)
+        params["timeInForce"] = "GTC"
+        side = "sell" if st["side"] == "LONG" else "buy"
+        return self.exchange.create_order(
+            symbol, "limit", side, self.round_amount(symbol, leg["qty"]), self.round_price(symbol, leg["price"]), params
+        )
+
+    def _fill_price(self, symbol: str, leg: dict) -> float:
+        """Giá khớp thật của một TP, đọc không được thì lấy giá đặt."""
+        if leg["id"] in ("", "market"):
+            return leg["price"]
+        try:
+            order = self.exchange.fetch_order(leg["id"], symbol)
+            return float(order.get("average") or order.get("price") or leg["price"])
+        except Exception as exc:
+            logger.warning(f"[{symbol}] Chưa đọc được giá khớp TP{leg['n']}: {exc}")
+            return leg["price"]
+
+    def _cut_risk(self, st: dict, pos: dict, sls: list[dict]) -> bool:
+        """Sau TP1: SL dời lên còn `tp1_stop_r` rủi ro. False nếu SL hiện tại đã tốt hơn hoặc giá chưa cho phép."""
+        sign = side_sign(st["side"])
+        target = self.round_price(st["symbol"], st["entry"] - sign * self.h.tp1_stop_r * st["r_dist"])
+        if sign * (target - st["sl"]) <= 0:
+            st["risk_cut"] = True
+            self.save()
+            return False
+        if sign * (pos["mark"] - target) <= 0:
+            return False
+        self._place_sl(st, pos["qty"], target, replace=sls)
+        st["risk_cut"] = True
+        self.save()
+        return True
 
     def _breakeven(self, st: dict) -> float:
         return self.round_price(st["symbol"], risk.breakeven_price(st["entry"], st["side"], self.h.fee_rate))
@@ -475,15 +512,23 @@ class HybridClient(MultiAssetFuturesClientV3):
         for note in self._place_legs(st, pos["mark"]):
             events.append(Event(f"{name}: {note}.", symbol))
 
-        # 3. Hòa vốn sau TP1 (hoặc khi giá chạm 1R nếu không có TP1), rồi SL đuổi khi hết TP
+        # 3. Sau TP1 (hoặc khi giá chạm 1R nếu không có TP1): SL giảm còn nửa rủi ro, giá tới 1.5R mới về hòa vốn.
+        #    Rồi SL đuổi khi hết TP. Dời thẳng về hòa vốn lúc khớp TP1 thì SL chỉ cách giá vài giá nhỏ, nhiễu là chạm.
         tp1 = next((x for x in st["legs"] if x["n"] == 1), None)
         if tp1:
             reached = tp1["status"] == "done"
         else:
             reached = sign * (pos["mark"] - st["entry"]) >= self.h.tp1_r * st["r_dist"]
-        if reached and not st["be_done"] and self._try_breakeven(st, pos, sls):
-            events.append(Event(f"🛡 {name}: đã dời SL về hòa vốn {self.fmt(symbol, st['sl'])} (đã tính phí).", symbol))
-            return
+        if reached and not st["be_done"]:
+            if sign * (pos["mark"] - st["entry"]) >= self.h.breakeven_r * st["r_dist"]:
+                if self._try_breakeven(st, pos, sls):
+                    events.append(Event(f"🛡 {name}: giá đã đi {self.h.breakeven_r:g}R, SL về hòa vốn {self.fmt(symbol, st['sl'])} (đã tính phí).", symbol))
+                    return
+            elif not st.get("risk_cut") and self._cut_risk(st, pos, sls):
+                events.append(Event(
+                    f"🛡 {name}: SL dời lên {self.fmt(symbol, st['sl'])}, rủi ro còn {self.h.tp1_stop_r:g}R. "
+                    f"Giá đi tới {self.h.breakeven_r:g}R thì SL về hòa vốn.", symbol))  # fmt: skip
+                return
         if tp1 and reached and all(x["status"] in ("done", "cancelled") for x in st["legs"]):
             self._trail(st, pos, sls, events)
 
@@ -500,9 +545,14 @@ class HybridClient(MultiAssetFuturesClientV3):
             if gone and st["qty"] - qty >= leg["qty"] - half_step:
                 leg["status"], st["qty"] = "done", risk.floor_step(st["qty"] - leg["qty"] + half_step, step)
                 self.save()
-                events.append(Event(f"🎯 {name} khớp TP{leg['n']}: {leg['qty']:g} @ {self.fmt(symbol, leg['price'])}. Còn {qty:g}.", symbol))
+                fill = self._fill_price(symbol, leg)
+                planned = "" if abs(fill - leg["price"]) < 1e-9 else f" (đặt {self.fmt(symbol, leg['price'])})"
+                events.append(Event(f"🎯 {name} khớp TP{leg['n']}: {leg['qty']:g} @ {self.fmt(symbol, fill)}{planned}. Còn {qty:g}.", symbol))
         missing = [x for x in st["legs"] if x["status"] == "open" and x["id"] not in live]
-        changed = abs(st["qty"] - qty) > half_step
+        # TP là lệnh limit nên có thể khớp từng phần: phần đó không phải người dùng đổi khối lượng
+        mine = {x["id"] for x in st["legs"] if x["status"] == "open"}
+        partial = sum(float(o.get("filled") or 0) for o in tps if str(o.get("id")) in mine)
+        changed = abs(st["qty"] - partial - qty) > half_step
         key = f"sync:{symbol}"
         if not missing and not changed:
             self._seen.pop(key, None)

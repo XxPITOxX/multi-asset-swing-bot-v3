@@ -22,6 +22,7 @@ class Incoming:
     text: str
     is_button: bool = False
     message_id: int = 0
+    sent: float = 0.0  # giờ tin có nút được gửi (giây), để biết cảnh báo đã cũ chưa
 
 
 class Telegram:
@@ -133,7 +134,7 @@ class Telegram:
             return None
         if button:
             self._put("answerCallbackQuery", {"callback_query_id": button["id"]}, 30)
-            return Incoming(str(button.get("data") or ""), True, int(message.get("message_id") or 0))
+            return Incoming(str(button.get("data") or ""), True, int(message.get("message_id") or 0), float(message.get("date") or 0))
         if now - float(message.get("date") or 0) > MAX_AGE_SECONDS:
             logger.info("Bỏ qua tin Telegram cũ.")
             return None

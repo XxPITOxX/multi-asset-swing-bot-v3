@@ -110,6 +110,8 @@ def test_balance_after_push(play):
     assert len(found) == 1 and found[0].loud and "108.2 - 109.9" in found[0].text
     assert found[0].stops == (("long", "107.7"), ("short", "110.4"))
     assert "trade:short:BTC:110.4" in str(order_buttons("BTC", found[0].stops))
+    data = order_buttons("BTC", found[0].stops, found[0].ts)[0][1][1]
+    assert data == f"trade:short:BTC:110.4:{found[0].ts // 1000}" and len(data.encode()) <= 64  # Telegram giới hạn 64 byte
     assert kinds(play(PUSH, *SMALL, (109, 109.3, 108.9, 109.05, 10))).count("balance") == 1
 
 

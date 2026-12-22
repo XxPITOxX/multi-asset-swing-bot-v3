@@ -18,6 +18,8 @@ class HybridConfig:
     trail_bars: int = 10  # SL đuổi theo đáy/đỉnh N nến 15m đã đóng
     tp1_r: float = 1.0
     tp2_r: float = 2.0
+    tp1_stop_r: float = 0.5  # khớp TP1 thì SL dời lên còn 0.5R rủi ro, chưa về hòa vốn ngay (dễ bị nhiễu quét)
+    breakeven_r: float = 1.5  # giá đi được 1.5R mới dời SL về hòa vốn
     confirm_seconds: int = 60
     cycle_seconds: float = 3.0
 

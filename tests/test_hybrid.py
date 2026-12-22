@@ -28,6 +28,7 @@ class Exchange:
         self.pos, self.orders, self.log = {}, {}, []
         self.equity, self.next_id, self.fail, self.incomes, self.margin_mode = 10_000.0, 1, {}, [], "isolated"
         self.candles = [[0, 100, 101, 99, 100, 1]] * 120  # ATR = 2
+        self.filled = {}
 
     def amount_to_precision(self, symbol, qty):
         return decimal_to_precision(qty, ccxt.TRUNCATE, 0.001, ccxt.TICK_SIZE)
@@ -55,12 +56,15 @@ class Exchange:
         ]  # fmt: skip
 
     def fetch_open_orders(self, symbol, params=None):
-        return [dict(o) for o in self.orders.values() if o["symbol"] == symbol] if (params or {}).get("trigger") else []
+        trigger = bool((params or {}).get("trigger"))  # Binance trả lệnh kích hoạt và lệnh thường ở hai API khác nhau
+        return [dict(o) for o in self.orders.values() if o["symbol"] == symbol and (o["type"] != "limit") == trigger]
 
     def cancel_order(self, oid, symbol, params=None):
         self.log.append(("cancel", self.orders.pop(oid)["kind"]))
 
-    def fetch_order(self, *a, **k):
+    def fetch_order(self, oid, symbol=None, params=None):
+        if oid in self.filled:
+            return {"id": oid, "status": "closed", "average": self.filled[oid]}
         raise ccxt.RequestTimeout("lookup")
 
     def fapiPrivateGetIncome(self, params):
@@ -85,15 +89,21 @@ class Exchange:
         kind = "SL" if type == "STOP_MARKET" else "TP"
         if kind in self.fail:
             raise self.fail[kind]
+        if type == "limit":
+            return {"id": self.add(symbol, kind, side, amount, float(price), bool(params.get("reduceOnly")), limit=True)}
         return {"id": self.add(symbol, kind, side, amount, params["triggerPrice"], bool(params.get("reduceOnly")))}
 
-    def add(self, symbol, kind, side, amount, trigger, reduce=True, close_position=False):
+    def add(self, symbol, kind, side, amount, trigger, reduce=True, close_position=False, limit=False):
         oid = str(self.next_id)
         self.next_id += 1
+        info = "LIMIT" if limit else "STOP_MARKET" if kind == "SL" else "TAKE_PROFIT_MARKET"
         self.orders[oid] = {
             "id": oid, "symbol": symbol, "kind": kind, "side": side, "amount": amount, "triggerPrice": trigger, "reduceOnly": reduce,
-            "info": {"orderType": "STOP_MARKET" if kind == "SL" else "TAKE_PROFIT_MARKET", "closePosition": close_position},
+            "type": "limit" if limit else info.lower(), "price": trigger if limit else None, "filled": 0.0,
+            "info": {"orderType": info, "closePosition": close_position},
         }  # fmt: skip
+        if limit:
+            del self.orders[oid]["triggerPrice"]
         self.log.append(("place", kind))
         return oid
 
@@ -101,12 +111,14 @@ class Exchange:
         self.prices[symbol] = price
         for oid, o in list(self.orders.items()):
             up = (o["kind"] == "TP") == (o["side"] == "sell")
-            if o["symbol"] == symbol and (price >= o["triggerPrice"] if up else price <= o["triggerPrice"]):
+            at = o.get("triggerPrice") or o["price"]
+            if o["symbol"] == symbol and (price >= at if up else price <= at):
                 self._move(symbol, o["amount"] if o["side"] == "buy" else -o["amount"], o["reduceOnly"])
+                self.filled[oid] = at if o["type"] == "limit" else price  # lệnh limit khớp đúng giá đặt
                 del self.orders[oid]
 
     def of(self, kind, symbol=BTC):
-        return sorted((o["triggerPrice"], o["amount"]) for o in self.orders.values() if o["kind"] == kind and o["symbol"] == symbol)
+        return sorted((o.get("triggerPrice") or o["price"], o["amount"]) for o in self.orders.values() if o["kind"] == kind and o["symbol"] == symbol)
 
     def qty(self, symbol=BTC):
         return self.pos.get(symbol, (0.0, 0.0))[0]
@@ -189,8 +201,14 @@ def test_full_life_of_a_trade(client, side, s):
     ex.go(100 + s * 2)
     ex.log.clear()
     out = run(client)
-    assert "khớp TP1" in out and "hòa vốn" in out
+    assert "khớp TP1" in out and f"@ {client.fmt(BTC, 100 + s * 2)}." in out and "rủi ro còn 0.5R" in out
+    assert "(đặt" not in out  # TP limit khớp đúng giá đặt
     assert ex.log == [("place", "SL"), ("cancel", "SL")]
+    assert ex.of("SL")[0][0] == 100 - s * 1  # còn nửa rủi ro, chưa về hòa vốn
+    assert run(client) == ""
+
+    ex.go(100 + s * 3)  # 1.5R
+    assert "hòa vốn" in run(client)
     assert ex.of("SL")[0][0] == pytest.approx(100 + s * 0.12)
 
     ex.go(100 + s * 5)
@@ -258,6 +276,8 @@ def test_restart_keeps_managing(client, hcfg):
     again = build(hcfg, client.exchange)
     assert run(again) == ""
     client.exchange.go(102)
+    assert "rủi ro còn 0.5R" in run(again)
+    client.exchange.go(103)
     assert "hòa vốn" in run(again)
 
 
@@ -319,7 +339,7 @@ def test_removed_stop_is_restored_and_moved_stop_is_accepted(client):
 def test_cancelled_target_is_not_replaced(client):
     ex = client.exchange
     open_(client)
-    oid = next(k for k, o in ex.orders.items() if o["triggerPrice"] == 104)
+    oid = next(k for k, o in ex.orders.items() if o.get("triggerPrice", o["price"]) == 104)
     del ex.orders[oid]
     assert "TP2 đã bị hủy" in run(client)
     assert len(ex.of("TP")) == 1
@@ -535,3 +555,43 @@ def test_network_errors_do_not_leak_the_token(monkeypatch):
     with pytest.raises(ConnectionError) as err:
         Telegram("SECRET", 7).call("getMe", {})
     assert "SECRET" not in str(err.value) and err.value.__suppress_context__
+
+
+# ---------------------------------------------------------------- TP limit, khớp từng phần, nút cũ
+def test_targets_are_reduce_only_limits_and_report_the_real_fill(client):
+    ex = client.exchange
+    open_(client)
+    tps = [o for o in ex.orders.values() if o["kind"] == "TP"]
+    assert tps and all(o["type"] == "limit" and o["reduceOnly"] and "triggerPrice" not in o for o in tps)
+    tp1 = min(tps, key=lambda o: o["price"])
+    ex._move(BTC, -tp1["amount"], True)  # khớp ở giá tốt hơn giá đặt
+    ex.filled[tp1["id"]] = 102.3
+    del ex.orders[tp1["id"]]
+    ex.prices[BTC] = 102.3
+    out = run(client)
+    assert "khớp TP1" in out and "@ 102.3 (đặt 102)" in out
+
+
+def test_partly_filled_target_is_not_a_size_change(client):
+    ex = client.exchange
+    open_(client)
+    tp1 = min((o for o in ex.orders.values() if o["kind"] == "TP"), key=lambda o: o["price"])
+    part = round(tp1["amount"] / 2, 3)
+    ex._move(BTC, -part, True)
+    tp1["filled"] = part
+    ex.prices[BTC] = 102.0
+    out = run(client, 4)
+    assert "khối lượng đổi" not in out and "khớp TP1" not in out
+    assert len(ex.of("TP")) == 2
+
+
+def test_old_alert_button_is_refused(app, monkeypatch):
+    monkeypatch.setattr("hybrid.app.fetch_bars", lambda base: np.array([[0, 100, 103, 97, 100, 1, 1]] * 20, float))
+    monkeypatch.setattr("hybrid.app.compute_levels", lambda kind, bars: Levels(100.0, {}, 2.0, 2.0))
+    now = time.time()
+    app.handle(Incoming(f"trade:long:BTC:97.5:{int(now - 16 * 60)}", True, 9))
+    assert "16 phút" in app.tg.sent[-1][0] and app.tg.cleared == [(9, [])]
+    app.handle(Incoming("trade:long:BTC:97.5", True, 9, now - 20 * 60))  # nút kiểu cũ: dựa vào giờ gửi tin
+    assert "20 phút" in app.tg.sent[-1][0]
+    app.handle(Incoming(f"trade:long:BTC:97.5:{int(now - 60)}", True, 9))
+    assert "0.50%" in app.tg.sent[-1][0]

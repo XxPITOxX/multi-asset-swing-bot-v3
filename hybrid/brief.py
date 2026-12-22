@@ -1,5 +1,6 @@
 """Bản tin đầu phiên: lúc nào gửi và nội dung gì."""
 import logging
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as clock
 from typing import Callable
@@ -39,6 +40,19 @@ def due_day(now: datetime, last_sent: str) -> str:
     return day.isoformat() if day.weekday() < 5 and now >= start and last_sent != day.isoformat() else ""
 
 
+def brief_levels(kind: str, bars, now: datetime) -> Levels:
+    """Sau giờ Mỹ mở, mốc lấy đúng như cảnh báo đã chốt lúc mở cửa (từ nến trước giờ mở); giá, ATR hiện tại và VWAP vẫn là
+    số mới nhất. Tính lại từ đầu thì Value Area của cổ phiếu tính cả phiên đang chạy và nhảy hẳn so với mốc cảnh báo."""
+    live = compute_levels(kind, bars)
+    cut = us_open_ms(now.astimezone(VN).date())
+    before = bars[bars[:, 0] < cut]
+    if bars[-1, 0] < cut or len(before) < 200:
+        return live
+    frozen = compute_levels(kind, before)
+    marks = {k: v for k, v in frozen.marks.items() if k != "VWAP"} | ({"VWAP": live.marks["VWAP"]} if "VWAP" in live.marks else {})
+    return replace(frozen, price=live.price, marks=marks, atr_now=live.atr_now)
+
+
 def fee_r(lv: Levels, fee_rate: float) -> float:
     return 2 * fee_rate * lv.price / (STOP_ATR * lv.atr_us)
 
@@ -51,7 +65,7 @@ def header(now: datetime) -> str:
     elif now < opens:
         session = f"Mỹ mở cửa lúc {opens:%H:%M}, còn {int((opens - now).total_seconds() // 60)} phút"
     else:
-        session = f"Mỹ đã mở cửa từ {opens:%H:%M}"
+        session = f"Mỹ đã mở cửa từ {opens:%H:%M}, mốc giữ như lúc mở cửa"
     return f"📰 <b>Bản tin {now:%d/%m %H:%M}</b>\n{session}"
 
 
@@ -99,7 +113,7 @@ def build_brief(
     failed = []
     for base, kind in kinds.items():
         try:
-            found[base] = compute_levels(kind, fetch(base))
+            found[base] = brief_levels(kind, fetch(base), now)
         except Exception as exc:
             logger.warning(f"[{base}] Không tính được mốc cho bản tin: {type(exc).__name__}: {exc}")
             failed.append(base)

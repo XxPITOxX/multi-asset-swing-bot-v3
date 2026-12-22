@@ -182,3 +182,24 @@ def test_app_sends_once_per_day_and_retries_after_failure(client, hcfg, monkeypa
     app.handle(Incoming("📰 Bản tin"))
     app._brief_thread.join()
     assert len(calls) == 3 and app.tg.sent[-1][0] == "BAN TIN"
+
+
+def test_late_brief_uses_the_levels_frozen_at_the_open():
+    """Bản tin gửi sau giờ mở cửa phải dùng đúng mốc cảnh báo đang dùng, không tính phiên đang chạy vào Value Area."""
+    rng = np.random.default_rng(3)
+    end = ms(2026, 12, 14, 16, 0)  # 23h VN, Mỹ đã mở 1,5 giờ
+    bars = make_bars(end)
+    bars[:, 4] = 100 + np.cumsum(rng.normal(0, 0.3, len(bars)))
+    bars[:, 1], bars[:, 2], bars[:, 3] = bars[:, 4], bars[:, 4] + 0.5, bars[:, 4] - 0.5
+    bars[bars[:, 0] >= ms(2026, 12, 14, 14, 30), 5] = 500  # phiên đang chạy volume lớn: tính lại thì Value Area nhảy
+    now = datetime.fromtimestamp(end / 1000, UTC)
+    cut = ms(2026, 12, 14, 14, 30)
+    frozen = compute_levels(TRADFI, bars[bars[:, 0] < cut])
+    live = compute_levels(TRADFI, bars)
+    lv = brief.brief_levels(TRADFI, bars, now)
+    assert live.marks["VAL"] != frozen.marks["VAL"]
+    assert {k: v for k, v in lv.marks.items() if k != "VWAP"} == {k: v for k, v in frozen.marks.items() if k != "VWAP"}
+    assert lv.price == live.price and lv.marks["VWAP"] == live.marks["VWAP"]
+    early = datetime.fromtimestamp(ms(2026, 12, 14, 13, 30) / 1000, UTC)  # trước giờ mở: tính bình thường
+    before = bars[bars[:, 0] < ms(2026, 12, 14, 13, 30)]
+    assert brief.brief_levels(TRADFI, before, early) == compute_levels(TRADFI, before)

@@ -86,7 +86,9 @@ Không chạy v3 và v4 cùng lúc trên một tài khoản. `handover_watcher.p
 Người đọc chart và quyết định, bot lo khối lượng, SL/TP, khóa lỗ ngày và báo qua Telegram. Không chạy cùng lúc với `bot.py` trên một tài khoản.
 
 - Nút LONG/SHORT trong cảnh báo, hoặc `/long BTC [sl 98500] [tp 101000] [risk 0.3]`: bot tự tính SL nếu không ghi, rồi hiện kế hoạch, bấm xác nhận mới đặt lệnh.
-- Chốt 1/3 ở 1R rồi dời SL về hòa vốn (gồm phí), 1/3 ở 2R hoặc mốc tự chọn, phần còn lại theo SL đuổi 10 nến 15m.
+- TP là lệnh LIMIT reduce-only (khớp đúng giá, không trượt). Chốt 1/3 ở 1R, khi đó SL dời lên còn 0.5R rủi ro; giá đi tới 1.5R thì SL về hòa vốn (gồm phí). 1/3 ở 2R hoặc mốc tự chọn, phần còn lại theo SL đuổi 10 nến 15m.
+- Nút LONG/SHORT của cảnh báo cũ hơn 15 phút bị từ chối (setup thường đã chạy xong), muốn vào thì gõ lệnh.
+- Bản tin gửi sau giờ Mỹ mở cửa dùng đúng mốc đã chốt lúc mở cửa, giống mốc của cảnh báo.
 - Lệnh vào tay trên Binance được gắn SL (1,5 × ATR 15m, bóp lại nếu rủi ro quá 1%) và TP sau khoảng 3-6 giây.
 - Lỗ 3% trong ngày: đóng hết và đóng mọi lệnh mới tới 7h sáng VN, kể cả sau khi khởi động lại.
 - Bản tin đầu phiên lúc 20h30 VN các ngày trong tuần (20h00 khi Mỹ vào giờ mùa hè), hoặc gõ `/brief`: hộp High/Low, Previous Day High/Low, Asian/European Session High/Low, VAH/POC/VAL, VWAP, ATR. Mốc tính từ nến Binance thật, kể cả khi chạy demo.
