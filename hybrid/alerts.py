@@ -17,22 +17,21 @@ from typing import Callable, Optional
 import numpy as np
 
 from hybrid.brief import BEFORE_OPEN, BRIEF_TIME, NAMES, VN, us_open
-from hybrid.levels import BAR_MS, EDGES, MAX_STALE_MS, Levels, compute_levels, fetch_rows, us_open_ms
+from hybrid.levels import BAR_MS, MAX_STALE_MS, MERGE_ATR, STOP_BUFFER_ATR, Levels, compute_levels, fetch_rows, us_open_ms, zones
 from market_calendar import us_market_holidays
 
 logger = logging.getLogger("hybrid")
-MERGE_ATR = 0.5  # các mốc cách nhau dưới mức này gộp thành một vùng
-TOUCH_ATR = 0.25
 NEAR_ATR = 0.5
 PUSH_RANGE_ATR = 1.5
 PUSH_VOLUME = 2.0
 PUSH_COOLDOWN_BARS = 2
 BALANCE_BARS = 3
 BALANCE_WITHIN_BARS = 8  # Balance phải hình thành trong 2 giờ sau Push
-STOP_BUFFER_ATR = 0.25
 SWEEPABLE = {"PDH": 1, "LH": 1, "PDL": -1, "LL": -1}  # 1: đỉnh, -1: đáy
 POLL_SECONDS = 15
 OUTAGE_SECONDS = 180
+TOUCH_GRACE_MS = 2 * 60_000  # chạm ở những giây cuối nến chỉ thấy được sau khi nến đã đóng
+ALERT_TTL_SECONDS = 15 * 60
 
 
 @dataclass(frozen=True)
@@ -41,18 +40,12 @@ class Alert:
     ts: int  # thời điểm phát hiện (ms)
     text: str
     loud: bool
+    stops: tuple[tuple[str, str], ...] = ()  # (long/short, SL theo cấu trúc hoặc rỗng để bot tự tính) cho nút vào lệnh
 
 
-def zones(lv: Levels) -> list[tuple[float, float, list[str]]]:
-    """Các vùng (đáy, đỉnh, tên các mốc) sau khi gộp mốc gần nhau."""
-    out: list[tuple[float, float, list[str]]] = []
-    for name in sorted((k for k in EDGES if k in lv.marks), key=lv.marks.get):
-        x = lv.marks[name]
-        if out and x - out[-1][1] < MERGE_ATR * lv.atr_us:
-            out[-1] = (out[-1][0], x, out[-1][2] + [name])
-        else:
-            out.append((x, x, [name]))
-    return out
+def order_buttons(base: str, stops: tuple[tuple[str, str], ...]) -> Optional[list]:
+    names = {"long": "🟢 LONG", "short": "🔴 SHORT"}
+    return [[(f"{names[side]} {base}", f"trade:{side}:{base}:{sl}") for side, sl in stops]] if stops else None
 
 
 def label(names: list[str]) -> str:
@@ -65,7 +58,7 @@ class Detector:
     def __init__(self, base: str, kind: str, start_ms: int, fmt: Callable[[float], str]):
         self.base, self.kind, self.start, self.fmt = base, kind, start_ms, fmt
         self.us_open = us_open_ms(datetime.fromtimestamp(start_ms / 1000, VN).date())
-        self._touched: set[str] = set()
+        self._touched: dict[str, float] = {}  # tên mốc -> giá mốc lúc báo
         self._swept: set[str] = set()
         self._push: Optional[tuple[int, int, float]] = None  # (giờ mở nến, hướng, biên độ) của Push gần nhất
         self._balanced = False
@@ -78,6 +71,8 @@ class Detector:
         lv = compute_levels(self.kind, bars[:i])
         if bars[i, 0] >= self.us_open:
             self._frozen = lv
+            # Trước giờ Mỹ mở, đỉnh/đáy Âu và VAH/VAL còn thay đổi. Mốc đã dời hẳn thì là mốc mới, được báo lại.
+            self._touched = {n: x for n, x in self._touched.items() if abs(lv.marks.get(n, x) - x) < MERGE_ATR * lv.atr_us}
         return lv
 
     def update(self, bars: np.ndarray, closed: int) -> list[Alert]:
@@ -86,20 +81,21 @@ class Detector:
         for i in range(int(np.searchsorted(bars[:, 0], self._next)), len(bars)):
             lv = self._levels(bars, i)
             found = zones(lv)
-            self._check_touch(bars[i], lv, found, alerts)
+            self._check_touch(bars[i], bars[i - 1, 4], lv, found, alerts)
             if i < closed:
                 self._check_closed(bars, i, lv, found, alerts)
                 self._next = int(bars[i, 0]) + BAR_MS
         return alerts
 
-    def _check_touch(self, bar, lv: Levels, found, alerts: list[Alert]) -> None:
-        pad = TOUCH_ATR * lv.atr_us
+    def _check_touch(self, bar, before: float, lv: Levels, found, alerts: list[Alert]) -> None:
+        """Chỉ báo khi giá thật sự chạm vào vùng. `before`: giá đóng nến trước, để biết giá đi tới từ phía nào."""
         for lo, hi, names in found:
-            if bar[3] <= hi + pad and bar[2] >= lo - pad and not set(names) <= self._touched:
-                self._touched |= set(names)
+            if bar[3] <= hi and bar[2] >= lo and not set(names) <= set(self._touched):
+                self._touched.update({n: lv.marks[n] for n in names})
+                what = "🔺 {} chạm High" if before < lo else "🔻 {} chạm Low" if before > hi else "📍 {} đang ở vùng"
                 where = self.fmt(lo) if lo == hi else f"{self.fmt(lo)} - {self.fmt(hi)}"
-                text = f"📍 <b>{self.base} chạm {label(names)}</b> ({where}), giá {self.fmt(bar[4])}"
-                alerts.append(Alert("touch", int(bar[0]), text, False))
+                text = f"<b>{what.format(self.base)} {where}</b>\n{label(names)}. Giá hiện tại {self.fmt(bar[4])}, mở chart xem."
+                alerts.append(Alert("touch", int(bar[0]), text, True, (("long", ""), ("short", ""))))
 
     def _check_closed(self, bars: np.ndarray, i: int, lv: Levels, found, alerts: list[Alert]) -> None:
         t, o, h, lo, c, vol = bars[i, :6]
@@ -127,9 +123,9 @@ class Detector:
                 self._swept |= set(names)
                 order, stop = ("short", extreme + STOP_BUFFER_ATR * unit) if side > 0 else ("long", extreme - STOP_BUFFER_ATR * unit)
                 alerts.append(Alert("sweep", done, (
-                    f"🪤 <b>{self.base} quét {label(names)} rồi đóng nến quay lại</b>\nRâu tới {self.fmt(extreme)}, đóng {self.fmt(c)}\n"
-                    f"Nếu chart xác nhận đảo chiều: <code>/{order} {self.base} sl {self._plain(stop)}</code>"
-                ), True))  # fmt: skip
+                    f"🪤 <b>{self.base} Liquidity Sweep {label(names)}</b> (đóng nến quay lại)\nRâu tới {self.fmt(extreme)}, đóng {self.fmt(c)}\n"
+                    f"Chart xác nhận đảo chiều thì {order.upper()}, SL {self.fmt(stop)}"
+                ), True, ((order, self._plain(stop)),)))  # fmt: skip
 
         # Push: nến rộng VÀ khối lượng lớn
         body, size = c - o, h - lo
@@ -140,7 +136,7 @@ class Detector:
             at = near(lo, h)
             if at and not repeated:
                 alerts.append(Alert("push", done, (
-                    f"{'🚀' if side > 0 else '🔻'} <b>{self.base} Push {'lên' if side > 0 else 'xuống'}</b> tại {label(at)}\n"
+                    f"{'🚀' if side > 0 else '🔻'} <b>{self.base} Push {'lên' if side > 0 else 'xuống'}</b> gần {label(at)}\n"
                     f"Nến {size / unit:.1f} ATR, volume x{vol / bars[i - 20 : i, 5].mean():.1f}. Đừng đuổi theo, chờ Balance."
                 ), False))  # fmt: skip
             return
@@ -161,12 +157,11 @@ class Detector:
             alerts.append(Alert("balance", done, (
                 f"⏳ <b>{self.base} đang Balance</b> sau Push {'lên' if self._push[1] > 0 else 'xuống'}, sát {label(at)}\n"
                 f"Hộp {self.fmt(bottom)} - {self.fmt(top)}. Mở chart chờ Decision.\n"
-                f"Phá lên: <code>/long {self.base} sl {self._plain(bottom - pad)}</code>\n"
-                f"Phá xuống: <code>/short {self.base} sl {self._plain(top + pad)}</code>"
-            ), True))  # fmt: skip
+                f"Phá lên: LONG, SL {self.fmt(bottom - pad)}\nPhá xuống: SHORT, SL {self.fmt(top + pad)}"
+            ), True, (("long", self._plain(bottom - pad)), ("short", self._plain(top + pad)))))  # fmt: skip
 
     def _plain(self, price: float) -> str:
-        return self.fmt(price).replace(",", "")  # để chép thẳng vào lệnh
+        return self.fmt(price).replace(",", "")  # để gắn vào nút vào lệnh
 
 
 def session_start(now: datetime) -> Optional[datetime]:
@@ -234,10 +229,10 @@ class Monitor:
         if key not in self._detectors:
             self._detectors[key] = Detector(base, self.kinds[base], start_ms, lambda x: self.fmt(base, x))
         for alert in self._detectors[key].update(rows, closed):
-            if now_ms - alert.ts > BAR_MS:
+            if now_ms - alert.ts > BAR_MS + (TOUCH_GRACE_MS if alert.kind == "touch" else 0):
                 continue  # chuyện cũ trước khi bot bật hoặc trước khi chọn mã này
             logger.info(alert.text.replace("\n", " | "))
-            self.send(alert.text, silent=not alert.loud)
+            self.send(alert.text, buttons=order_buttons(base, alert.stops), silent=not alert.loud, ttl=ALERT_TTL_SECONDS)
             self._log(base, alert)
 
     def _load(self, base: str) -> np.ndarray:

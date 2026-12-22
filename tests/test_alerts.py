@@ -6,10 +6,9 @@ import numpy as np
 import pytest
 
 from hybrid import alerts
-from hybrid.alerts import Detector, Monitor, session_start, zones
+from hybrid.alerts import Detector, Monitor, order_buttons, session_start, zones
 from hybrid.app import App
 from hybrid.levels import BAR_MS, CRYPTO, Levels
-from hybrid.risk import parse_order
 from hybrid.telegram import Incoming
 from test_brief import MONDAY, make_bars
 from test_hybrid import FakeTg, client, hcfg  # noqa: F401
@@ -49,11 +48,25 @@ def test_zones_merge_close_levels():
 
 
 def test_touch_is_reported_once_while_candle_is_open(play):
-    near = (108, 109.6, 107.9, 109.5, 10)
+    assert play((108, 109.9, 107.9, 109.8, 10)) == []  # sát nhưng chưa chạm
+    near = (108, 110.1, 107.9, 109.5, 10)
     found = play(near, forming=True)
-    assert kinds(found) == ["touch"] and not found[0].loud and "đỉnh hôm qua + VAH" in found[0].text
-    assert kinds(play(near, near, near)) == ["touch"]
+    assert kinds(found) == ["touch"] and found[0].loud and "chạm High 110.0 - 110.6" in found[0].text and "Previous Day High + VAH" in found[0].text
+    assert kinds(play(near, near, near)).count("touch") == 1
     assert play((100, 101, 99, 100, 10)) == []
+    assert "chạm Low 90.0" in play((92, 92.5, 89.9, 91, 10), forming=True)[0].text
+
+
+def test_level_that_moved_before_us_open_is_reported_again(monkeypatch):
+    bars = make_bars(MONDAY + 6 * BAR_MS)  # nến thứ 5 là lúc Mỹ mở
+    bars[:, 2], bars[:, 3] = 100.2, 99.8
+    bars[-6, 1:6], bars[-1, 1:6] = (109, 110.2, 108, 109, 10), (109, 115.1, 108, 109, 10)
+    for lh, count in ((115.0, 2), (110.3, 1)):
+        def levels(kind, seen, lh=lh):
+            return Levels(100.0, {"LH": lh if seen[-1, 0] >= MONDAY + 3 * BAR_MS else 110.0, "LL": 80.0}, 2.0, 2.0)
+
+        monkeypatch.setattr(alerts, "compute_levels", levels)
+        assert kinds(Detector("BTC", CRYPTO, MONDAY, str).update(bars, len(bars))).count("touch") == count
 
 
 @pytest.mark.parametrize("candles", [
@@ -62,15 +75,13 @@ def test_touch_is_reported_once_while_candle_is_open(play):
 ])  # fmt: skip
 def test_sweep(play, candles):
     found = [a for a in play(*candles) if a.kind == "sweep"]
-    assert len(found) == 1 and found[0].loud and "quét đỉnh hôm qua" in found[0].text
-    command = found[0].text.split("<code>")[1].split("</code>")[0]
-    assert parse_order(command).side == "SHORT" and parse_order(command).sl == 112.5
+    assert len(found) == 1 and found[0].loud and "Liquidity Sweep Previous Day High" in found[0].text
+    assert found[0].stops == (("short", "112.5"),)
 
 
 def test_low_sweep_suggests_long(play):
     found = [a for a in play((91, 91.5, 88, 91, 10)) if a.kind == "sweep"]
-    order = parse_order(found[0].text.split("<code>")[1].split("</code>")[0])
-    assert (order.side, order.sl) == ("LONG", 87.5)
+    assert found[0].stops == (("long", "87.5"),)
 
 
 def test_falling_back_after_hours_above_is_not_a_sweep(play):
@@ -97,8 +108,8 @@ SMALL = [(109.5, 109.9, 108.3, 108.5, 10), (108.5, 109.6, 108.2, 109.2, 10), (10
 def test_balance_after_push(play):
     found = [a for a in play(PUSH, *SMALL) if a.kind == "balance"]
     assert len(found) == 1 and found[0].loud and "108.2 - 109.9" in found[0].text
-    orders = [parse_order(x.split("</code>")[0]) for x in found[0].text.split("<code>")[1:]]
-    assert [(o.side, o.sl) for o in orders] == [("LONG", 107.7), ("SHORT", 110.4)]
+    assert found[0].stops == (("long", "107.7"), ("short", "110.4"))
+    assert "trade:short:BTC:110.4" in str(order_buttons("BTC", found[0].stops))
     assert kinds(play(PUSH, *SMALL, (109, 109.3, 108.9, 109.05, 10))).count("balance") == 1
 
 
@@ -133,7 +144,7 @@ def test_monitor_skips_old_news_and_logs(monkeypatch, tmp_path):
     asked = []
     monkeypatch.setattr(alerts, "fetch_rows", lambda base, limit: asked.append(limit) or bars[-limit:])
     sent = []
-    m = Monitor({"BTC": CRYPTO}, lambda b, x: f"{x:.1f}", lambda text, silent=False: sent.append((text, silent)), tmp_path / "a.jsonl")
+    m = Monitor({"BTC": CRYPTO}, lambda b, x: f"{x:.1f}", lambda text, silent=False, **k: sent.append((text, silent)), tmp_path / "a.jsonl")
     now = datetime.fromtimestamp(MONDAY / 1000, timezone.utc) + timedelta(hours=1, seconds=5)
     m.step(now)
     assert sent == []  # chưa chọn mã nào
@@ -141,10 +152,27 @@ def test_monitor_skips_old_news_and_logs(monkeypatch, tmp_path):
     m.step(now)
     m.step(now)
     assert asked == [1000, 50]
-    assert [("quét đáy" in t, silent) for t, silent in sent if "quét" in t] == [(True, False)]
-    assert all(silent for t, silent in sent if "chạm" in t)
+    assert [("Sweep Previous Day Low" in t, silent) for t, silent in sent if "Sweep" in t] == [(True, False)]
+    assert [silent for t, silent in sent if "chạm" in t] == [False]
     assert len((tmp_path / "a.jsonl").read_text(encoding="utf-8").splitlines()) == len(sent)
     assert json.loads((tmp_path / "a.jsonl").read_text(encoding="utf-8").splitlines()[0])["symbol"] == "BTC"
+
+
+def test_touch_in_last_seconds_of_a_candle_is_not_lost(monkeypatch, tmp_path):
+    monkeypatch.setattr(alerts, "compute_levels", lambda kind, bars: LEVELS)
+    bars = make_bars(MONDAY + 4 * BAR_MS)
+    bars[:, 2], bars[:, 3] = 100.2, 99.8
+    monkeypatch.setattr(alerts, "fetch_rows", lambda base, limit: bars[-limit:].copy())
+    sent = []
+    m = Monitor({"BTC": CRYPTO}, lambda b, x: f"{x:.1f}", lambda text, **k: sent.append((text, k)), tmp_path / "a.jsonl")
+    m.focus = ("BTC",)
+    end = datetime.fromtimestamp(MONDAY / 1000, timezone.utc) + timedelta(hours=1)
+    m.step(end - timedelta(seconds=8))
+    assert sent == []
+    bars[-1, 2] = 110.2  # chạm sau lần xem cuối, nến đóng trước lần xem kế tiếp
+    m.step(end + timedelta(seconds=7))
+    sent = [x for x in sent if "chạm" in x[0]]
+    assert len(sent) == 1 and "chạm High" in sent[0][0] and "trade:long:BTC:" in str(sent[0][1]["buttons"])
 
 
 def test_monitor_refetches_after_a_gap_and_reports_outage_once(monkeypatch, tmp_path):
@@ -152,7 +180,7 @@ def test_monitor_refetches_after_a_gap_and_reports_outage_once(monkeypatch, tmp_
     state = {"end": 900}
     monkeypatch.setattr(alerts, "fetch_rows", lambda base, limit: full[: state["end"]][-limit:])
     sent = []
-    m = Monitor({"BTC": CRYPTO}, lambda b, x: str(x), lambda text, silent=False: sent.append(text), tmp_path / "a.jsonl")
+    m = Monitor({"BTC": CRYPTO}, lambda b, x: str(x), lambda text, silent=False, **k: sent.append(text), tmp_path / "a.jsonl")
     m._load("BTC")
     state["end"] = 1000
     assert np.all(np.diff(m._load("BTC")[:, 0]) == BAR_MS)

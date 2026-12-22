@@ -130,12 +130,21 @@ def test_brief_content_and_partial_failure():
     now = datetime(2026, 12, 14, 13, 30, tzinfo=UTC)
     parts, top = brief.build_brief({"BTC": CRYPTO, "ETH": CRYPTO}, lambda b, x: f"{x:.1f}", 0.0005, now, fetch)
     assert len(parts) == 1 and top == ["BTC"]
-    for text in ("21:30, còn 60 phút", "<b>BTC 100.0</b>", "TRONG vùng giá trị", "VWAP 100.0", "Không lấy được dữ liệu: ETH", "Gần mốc nhất: <b>BTC"):
+    for text in ("21:30, còn 60 phút", "<b>BTC 100.0</b>", "trong Value Area (prioritize Mean Reversion)", "High <b>", "Low <b>", "POC ", "VWAP 100.0", "| Asian Session 99.0 - 101.0", "Không lấy được dữ liệu: ETH", "Gần mốc nhất: <b>BTC"):
         assert text in parts[0]
     many, _ = brief.build_brief({f"A{i}": CRYPTO for i in range(30)}, lambda b, x: f"{x:.1f}", 0.0005, now, lambda b: make_bars(MONDAY))
     assert len(many) > 1 and all(len(p) < 4000 for p in many) and sum(p.count("<b>A") for p in many) >= 30
     with pytest.raises(ConnectionError):
         brief.build_brief({"ETH": CRYPTO}, lambda b, x: "", 0.0005, now, fetch)
+
+
+def test_box_lists_every_level_once():
+    marks = {"PDH": 110, "VAH": 110.6, "LH": 120, "PDL": 90, "LL": 80, "VAL": 99, "POC": 100, "VWAP": 101, "AH": 103, "AL": 97}
+    text = brief.symbol_block("BTC", Levels(100.0, marks, 2.0, 2.0), str, 0.0005)
+    assert "High <b>110 - 110.6 (Previous Day High + VAH)</b>, cách 5.0 ATR" in text and "Low <b>99 (VAL)</b>, cách 0.5 ATR" in text
+    assert "Trên nữa: 120 (European Session High)" in text and "Dưới nữa: 90 (Previous Day Low), 80 (European Session Low)" in text
+    top = brief.symbol_block("BTC", Levels(130.0, marks, 2.0, 2.0), str, 0.0005)
+    assert "High: không có" in top
 
 
 def test_low_range_symbol_is_context_only():

@@ -34,6 +34,10 @@ PROFILE_BARS = 192  # 48 giờ
 EQUITY_PROFILE_SESSIONS = 3
 US_ATR_SESSIONS = 5
 US_MORNING_END = clock(12, 0)
+MERGE_ATR = 0.5  # các mốc cách nhau dưới mức này gộp thành một vùng
+STOP_BUFFER_ATR = 0.25
+STOP_LOOKBACK = 8  # SL tự tính nằm sau đáy/đỉnh 2 giờ gần nhất
+MIN_STOP_ATR, MAX_STOP_ATR = 1.0, 3.0
 EDGES = ("PDH", "PDL", "LH", "LL", "VAH", "VAL")  # biên để xếp hạng; VWAP và POC gần như luôn ở sát giá
 CRYPTO, COMMODITY, TRADFI = "CRYPTO", "COMMODITY", "TRADFI"
 
@@ -55,6 +59,29 @@ class Levels:
         """(tên biên gần giá nhất, khoảng cách tính bằng số lần `atr_us`)."""
         name = min((k for k in EDGES if k in self.marks), key=lambda k: abs(self.marks[k] - self.price))
         return name, abs(self.marks[name] - self.price) / self.atr_us
+
+
+def zones(lv: Levels) -> list[tuple[float, float, list[str]]]:
+    """Các vùng (đáy, đỉnh, tên các mốc) từ thấp lên cao, sau khi gộp mốc gần nhau."""
+    out: list[tuple[float, float, list[str]]] = []
+    for name in sorted((k for k in EDGES if k in lv.marks), key=lv.marks.get):
+        x = lv.marks[name]
+        if out and x - out[-1][1] < MERGE_ATR * lv.atr_us:
+            out[-1] = (out[-1][0], x, out[-1][2] + [name])
+        else:
+            out.append((x, x, [name]))
+    return out
+
+
+def auto_stop(side: str, price: float, bars: np.ndarray, unit: float) -> float:
+    """SL sau đáy (LONG) hoặc đỉnh (SHORT) gần nhất, cách giá từ 1 đến 3 ATR."""
+    recent = bars[-STOP_LOOKBACK:]
+    if side == "LONG":
+        dist = price - (recent[:, 3].min() - STOP_BUFFER_ATR * unit)
+    else:
+        dist = recent[:, 2].max() + STOP_BUFFER_ATR * unit - price
+    dist = min(max(float(dist), MIN_STOP_ATR * unit), MAX_STOP_ATR * unit)
+    return price - dist if side == "LONG" else price + dist
 
 
 def fetch_rows(base: str, limit: int, http=requests) -> np.ndarray:

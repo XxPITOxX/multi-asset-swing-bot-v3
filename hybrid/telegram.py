@@ -7,11 +7,13 @@ import queue
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import requests
 
 logger = logging.getLogger("hybrid")
+LATE_SECONDS = 60  # tin gửi trễ hơn mức này thì ghi kèm giờ gốc
 MAX_AGE_SECONDS = 60  # tin gõ lúc bot đang tắt hoặc mất mạng thì bỏ, không thực hiện muộn
 
 
@@ -47,45 +49,59 @@ class Telegram:
         threading.Thread(target=self._send_loop, daemon=True).start()
 
     # ---------------------------------------------------------------- gửi
-    def send(self, text: str, buttons: Optional[list] = None, keyboard: Optional[list] = None, silent: bool = False) -> None:
+    def send(self, text: str, buttons: Optional[list] = None, keyboard: Optional[list] = None, silent: bool = False,
+             ttl: float = float("inf")) -> None:  # fmt: skip
+        """`ttl`: mất mạng quá số giây này thì bỏ tin. Mặc định gửi lại cho tới khi được."""
         msg = {"chat_id": self.user_id, "text": text[:4000], "parse_mode": "HTML", "disable_notification": silent}
         if buttons:
             msg["reply_markup"] = self._inline(buttons)
         elif keyboard:
             rows = [[{"text": label} for label in row] for row in keyboard]
             msg["reply_markup"] = {"keyboard": rows, "resize_keyboard": True, "is_persistent": True}
-        self._put("sendMessage", msg)
+        self._put("sendMessage", msg, ttl)
 
     def edit_buttons(self, message_id: int, buttons: list) -> None:
         params = {"chat_id": self.user_id, "message_id": message_id, "reply_markup": self._inline(buttons)}
-        self._put("editMessageReplyMarkup", params)
+        self._put("editMessageReplyMarkup", params, 60)
 
     @staticmethod
     def _inline(buttons: list) -> dict:
         return {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row] for row in buttons]}
 
-    def _put(self, method: str, params: dict) -> None:
+    def _put(self, method: str, params: dict, ttl: float) -> None:
         try:
-            self._outbox.put_nowait((method, params))
+            self._outbox.put_nowait((method, params, time.time(), ttl))
         except queue.Full:
             logger.error("Hàng đợi Telegram đầy, bỏ một tin.")
 
     def _send_loop(self) -> None:
         while True:
-            method, params = self._outbox.get()
-            for attempt in range(5):
-                try:
-                    data = self.call(method, params)
-                except ConnectionError as exc:
-                    logger.warning(str(exc))
-                    time.sleep(2**attempt)
-                    continue
-                if data.get("error_code") == 429:
-                    time.sleep(float((data.get("parameters") or {}).get("retry_after", 3)))
-                    continue
+            self._deliver(*self._outbox.get())
+
+    def _deliver(self, method: str, params: dict, created: float, ttl: float) -> None:
+        wait = 1.0
+        while time.time() - created <= ttl:
+            if "text" in params and time.time() - created > LATE_SECONDS:
+                at = datetime.fromtimestamp(created, timezone(timedelta(hours=7)))
+                body = {**params, "text": f"{params['text']}\n<i>(tin gửi trễ, lúc {at:%H:%M})</i>"}
+            else:
+                body = params
+            try:
+                data = self.call(method, body)
+            except ConnectionError as exc:
+                logger.warning(str(exc))
+                data = {"error_code": 503}
+            code = int(data.get("error_code") or 0)
+            if code == 429:
+                time.sleep(float((data.get("parameters") or {}).get("retry_after", 3)))
+            elif code >= 500:
+                time.sleep(wait)
+                wait = min(wait * 2, 30.0)
+            else:
                 if not data.get("ok"):
                     logger.warning(f"Telegram {method} bị từ chối: {data.get('description')}")
-                break
+                return
+        logger.warning(f"Telegram {method}: quá hạn nên bỏ tin.")
 
     # ---------------------------------------------------------------- nhận
     def _receive_loop(self) -> None:
@@ -116,7 +132,7 @@ class Telegram:
             logger.warning(f"Bỏ qua tin không phải từ chủ bot (Telegram ID {sender}).")
             return None
         if button:
-            self._put("answerCallbackQuery", {"callback_query_id": button["id"]})
+            self._put("answerCallbackQuery", {"callback_query_id": button["id"]}, 30)
             return Incoming(str(button.get("data") or ""), True, int(message.get("message_id") or 0))
         if now - float(message.get("date") or 0) > MAX_AGE_SECONDS:
             logger.info("Bỏ qua tin Telegram cũ.")

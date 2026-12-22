@@ -5,12 +5,14 @@ import queue
 import secrets
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from hybrid import brief, risk
 from hybrid.alerts import Monitor, session_start
 from hybrid.client import Event, HybridClient, short
 from hybrid.config import HybridConfig
+from hybrid.levels import MAX_STOP_ATR, auto_stop, compute_levels, fetch_bars
 from hybrid.risk import OrderError, OrderRequest
 from hybrid.telegram import Incoming, Telegram
 
@@ -20,6 +22,7 @@ CLOSE_ALL, HELP, BRIEF = "🧯 Đóng hết", "❓ Trợ giúp", "📰 Bản tin
 WATCH = "🔔 Cảnh báo"
 MAX_DRIFT_R = 0.25  # giá chạy quá 1/4 R từ lúc xem kế hoạch thì phải xác nhận lại
 FEE_WARNING_R = 0.25
+MIN_HINT_ATR = 0.5  # giá đã sát SL của cảnh báo thì SL đó quá ngắn, tính lại
 OUTAGE_ALERT_SECONDS = 30
 BRIEF_RETRY_SECONDS = 60
 
@@ -140,7 +143,7 @@ class App:
         when = "Đang canh tới 0h." if active else "Bot chỉ canh từ giờ bản tin tới 0h, các ngày Mỹ giao dịch."
         self.tg.send(
             f"🔔 <b>Mã được cảnh báo hôm nay</b> (bấm để bật/tắt, nên chọn 2-3 mã)\n{when}\n"
-            "🔕 im lặng: chạm vùng, Push. 🔊 có chuông: quét thanh khoản, Balance.",
+            "🔕 im lặng: Push. 🔊 có chuông: chạm High/Low, Liquidity Sweep, Balance.",
             buttons=self.watch_buttons(),
         )
 
@@ -203,6 +206,9 @@ class App:
                 self.tg.send("Xác nhận đã hết hạn. Hãy gửi lại lệnh.")
             else:
                 self.execute(job, data)
+        elif action == "trade":
+            side, base, sl = arg.split(":")
+            self.propose(OrderRequest(side.upper(), base), float(sl) if sl else None)
         elif action == "watch":
             self.toggle_watch(arg, msg.message_id)
         elif action in ("close", "be"):
@@ -246,7 +252,30 @@ class App:
                     self.tg.send(f"🚨 Chưa đóng được {short(symbol)} ({type(exc).__name__}). Kiểm tra trên Binance.")
 
     # ---------------------------------------------------------------- nội dung
-    def propose(self, req: OrderRequest) -> None:
+    def fill_stop(self, req: OrderRequest, hint: float | None) -> tuple[OrderRequest, str]:
+        """Điền SL cho lệnh chưa có: ưu tiên SL của cảnh báo (`hint`), không hợp thì sau đáy/đỉnh gần nhất."""
+        symbol = next((s for s in self.client.valid_watchlist if short(s) == req.base), None)
+        if symbol is None:
+            return replace(req, sl=0.0), ""  # make_plan sẽ báo mã không có trong danh sách
+        bars = fetch_bars(req.base)
+        unit = compute_levels(self.client.kinds()[req.base], bars).atr_us
+        price = self.client.price(symbol)
+        if hint:
+            dist = risk.side_sign(req.side) * (price - hint)
+            if dist <= 0:
+                raise OrderError(
+                    f"Giá {self.client.fmt(symbol, price)} đã vượt mức SL {self.client.fmt(symbol, hint)} của cảnh báo này, "
+                    f"setup không còn hiệu lực. Vẫn muốn vào thì gõ <code>/{req.side.lower()} {req.base}</code>."
+                )
+            if MIN_HINT_ATR * unit <= dist <= MAX_STOP_ATR * unit:
+                return replace(req, sl=hint), "SL theo cảnh báo"
+        sl = auto_stop(req.side, price, bars, unit)
+        return replace(req, sl=sl), f"SL tự tính theo {'đáy' if req.side == 'LONG' else 'đỉnh'} 2 giờ gần nhất, cách {abs(price - sl) / unit:.1f} ATR"
+
+    def propose(self, req: OrderRequest, hint: float | None = None) -> None:
+        note = ""
+        if req.sl is None:
+            req, note = self.fill_stop(req, hint)
         p = self.client.make_plan(req)
         f = lambda x: self.client.fmt(p.symbol, x)  # noqa: E731
         lines = [
@@ -255,6 +284,8 @@ class App:
             f"Khối lượng {p.qty:g} ≈ {p.notional:,.0f} USDT, ký quỹ {p.margin:,.0f}",
             f"Chạm SL lỗ ≈ <b>{p.risk_usdt:,.2f} USDT ({p.risk_pct:.2%})</b>, gồm phí {p.fee_r:.2f}R",
         ]
+        if note:
+            lines.insert(2, f"<i>{note}</i>")
         q1, q2, rest = p.legs
         if q1:
             lines.append(f"TP1 {f(p.tp1)} ({q1:g}), khớp xong SL về hòa vốn")
@@ -311,7 +342,8 @@ class App:
     def help_text(self) -> str:
         return (
             f"{risk.USAGE}\n\nBot tính khối lượng theo rủi ro {self.cfg.risk_pct:.2%} vốn rồi hiện kế hoạch. "
-            "Bạn bấm xác nhận thì lệnh mới được đặt.\n"
+            "Bạn bấm xác nhận thì lệnh mới được đặt, kèm SL và TP.\n"
+            "Cảnh báo có nút LONG/SHORT: bấm là hiện luôn kế hoạch, không cần gõ.\n"
             "Lệnh bạn vào thẳng trên Binance cũng được gắn SL/TP sau vài giây.\n"
             "Bản tin đầu phiên tự gửi lúc 20h30 các ngày trong tuần (20h00 khi Mỹ vào giờ mùa hè)."
         )

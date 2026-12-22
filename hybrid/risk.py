@@ -6,7 +6,7 @@ from typing import Optional
 
 MAX_SL_DISTANCE = 0.10  # SL xa hơn 10% gần như chắc chắn là gõ nhầm số
 USAGE = (
-    "Cú pháp: <code>/long BTC sl 98500</code>\n"
+    "Cú pháp: <code>/long BTC</code> (bot tự tính SL) hoặc <code>/long BTC sl 98500</code>\n"
     "Tùy chọn thêm: <code>tp 101000</code> (mốc TP2), <code>risk 0.3</code> (% vốn)"
 )
 
@@ -19,7 +19,7 @@ class OrderError(ValueError):
 class OrderRequest:
     side: str
     base: str
-    sl: float
+    sl: Optional[float] = None  # None: bot tự tính trước khi lập kế hoạch
     tp2: Optional[float] = None
     risk_pct: Optional[float] = None
 
@@ -35,10 +35,8 @@ def parse_order(text: str) -> OrderRequest:
         if not re.fullmatch(r"\d+(\.\d+)?", raw) or float(raw) <= 0:
             raise OrderError(f"Số sau “{key}” không đọc được. Dùng dấu chấm cho phần lẻ, không ngăn hàng nghìn (vd 98500.5).")
         opts[key] = float(raw)
-    if "sl" not in opts:
-        raise OrderError("Thiếu SL. Bot không nhận lệnh không có SL.\n" + USAGE)
     risk_pct = opts["risk"] / 100 if "risk" in opts else None
-    return OrderRequest(words[0].upper(), words[1].upper().removesuffix("USDT"), opts["sl"], opts.get("tp"), risk_pct)
+    return OrderRequest(words[0].upper(), words[1].upper().removesuffix("USDT"), opts.get("sl"), opts.get("tp"), risk_pct)
 
 
 def side_sign(side: str) -> int:

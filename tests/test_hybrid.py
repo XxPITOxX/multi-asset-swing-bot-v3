@@ -7,10 +7,13 @@ import pytest
 from ccxt.base.decimal_to_precision import decimal_to_precision
 
 import exchange_client
+import numpy as np
+
 from hybrid import risk
 from hybrid.app import App
 from hybrid.client import HybridClient
 from hybrid.config import HybridConfig
+from hybrid.levels import Levels, auto_stop
 from hybrid.risk import OrderError, OrderRequest, parse_order
 from hybrid.telegram import Incoming, Telegram
 
@@ -140,8 +143,9 @@ def open_(client, side="LONG", sl=98.0, **k):
 def test_parse_order():
     assert parse_order("/long btcusdt sl 98500.5 tp 101000 risk 0.3") == OrderRequest("LONG", "BTC", 98500.5, 101000.0, 0.003)
     assert parse_order("Short ETH SL 4100") == OrderRequest("SHORT", "ETH", 4100.0)
-    for bad in ("/long", "/long BTC", "/long BTC 98500", "/long BTC sl", "/long BTC sl 98,500", "/long BTC sl 98.500.1",
-                "/long BTC sl -5", "/long BTC sl nan", "/long BTC sl 1 sl 2", "/long BTC tp 5", "/long <b> sl 5"):  # fmt: skip
+    assert parse_order("/long BTC") == OrderRequest("LONG", "BTC", None)
+    for bad in ("/long", "/long BTC 98500", "/long BTC sl", "/long BTC sl 98,500", "/long BTC sl 98.500.1",
+                "/long BTC sl -5", "/long BTC sl nan", "/long BTC sl 1 sl 2", "/long <b> sl 5"):  # fmt: skip
         with pytest.raises(OrderError):
             parse_order(bad)
 
@@ -396,7 +400,7 @@ class FakeTg:
     def __init__(self):
         self.sent, self.cleared = [], []
 
-    def send(self, text, buttons=None, keyboard=None, silent=False):
+    def send(self, text, buttons=None, keyboard=None, silent=False, ttl=None):
         self.sent.append((text, buttons))
 
     def edit_buttons(self, mid, buttons):
@@ -422,6 +426,38 @@ def test_order_needs_confirmation_and_token_works_once(app):
     assert size > 0 and "Đã mở LONG BTC" in app.tg.sent[-1][0]
     app.handle(Incoming(plan_button, True, 1))
     assert ex.qty() == size and "hết hạn" in app.tg.sent[-1][0]
+
+
+def test_auto_stop_follows_structure_within_limits():
+    bars = lambda lo, hi: np.array([[0, 100, hi, lo, 100, 1, 1]] * 20, float)  # noqa: E731
+    assert auto_stop("LONG", 100, bars(97, 101), 2) == 96.5 and auto_stop("SHORT", 100, bars(97, 103), 2) == 103.5
+    assert auto_stop("LONG", 100, bars(99.9, 101), 2) == 98 and auto_stop("SHORT", 100, bars(99, 150), 2) == 106
+
+
+@pytest.mark.parametrize("data,sl", [
+    ("trade:long:BTC:", 96.5), ("trade:short:BTC:", 103.5),  # bot tự tính
+    ("trade:long:BTC:97.5", 97.5),  # theo cảnh báo
+    ("trade:long:BTC:80", 96.5), ("trade:short:BTC:100.1", 103.5),  # SL cảnh báo quá xa hoặc quá sát
+])  # fmt: skip
+def test_alert_button_fills_stop_and_still_asks(app, monkeypatch, data, sl):
+    monkeypatch.setattr("hybrid.app.fetch_bars", lambda base: np.array([[0, 100, 103, 97, 100, 1, 1]] * 20, float))
+    monkeypatch.setattr("hybrid.app.compute_levels", lambda kind, bars: Levels(100.0, {}, 2.0, 2.0))
+    app.handle(Incoming(data, True, 1))
+    ex = app.client.exchange
+    assert ex.qty() == 0 and "0.50%" in app.tg.sent[-1][0]
+    app.tg.press(app)
+    assert ex.of("SL") == [(sl, abs(ex.qty()))] and len(ex.of("TP")) == 2 and (ex.qty() > 0) == ("long" in data)
+
+
+def test_dead_setup_and_typed_order_without_stop(app, monkeypatch):
+    monkeypatch.setattr("hybrid.app.fetch_bars", lambda base: np.array([[0, 100, 103, 97, 100, 1, 1]] * 20, float))
+    monkeypatch.setattr("hybrid.app.compute_levels", lambda kind, bars: Levels(100.0, {}, 2.0, 2.0))
+    app.handle(Incoming("trade:long:BTC:101", True, 1))
+    assert "không còn hiệu lực" in app.tg.sent[-1][0]
+    app.handle(Incoming("/long BTC"))
+    assert "96.5" in app.tg.sent[-1][0] and "tự tính" in app.tg.sent[-1][0]
+    app.handle(Incoming("/long DOGE"))
+    assert "không có trong danh sách" in app.tg.sent[-1][0]
 
 
 def test_cancel_expiry_and_price_drift(app, monkeypatch):
@@ -467,6 +503,26 @@ def test_only_owner_in_private_chat_and_fresh(monkeypatch):
     press["callback_query"]["from"]["id"] = 7
     assert tg.parse(press, 1001) == Incoming("ok:x", True, 5)
     assert Telegram("SECRET", 0).parse(msg(0), 1001) is None
+
+
+def test_messages_survive_a_long_outage_but_old_alerts_do_not(monkeypatch):
+    clock, sent = [1000.0], []
+    monkeypatch.setattr("hybrid.telegram.time.time", lambda: clock[0])
+    monkeypatch.setattr("hybrid.telegram.time.sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    tg = Telegram("SECRET", 7)
+
+    def call(method, params, timeout=10):
+        if clock[0] < 3000:
+            raise ConnectionError("x")
+        sent.append(params["text"])
+        return {"ok": True}
+
+    monkeypatch.setattr(tg, "call", call)
+    tg.send("quan trọng")
+    tg.send("cảnh báo", ttl=900)
+    while not tg._outbox.empty():
+        tg._deliver(*tg._outbox.get())
+    assert len(sent) == 1 and sent[0].startswith("quan trọng") and "gửi trễ" in sent[0]
 
 
 def test_network_errors_do_not_leak_the_token(monkeypatch):

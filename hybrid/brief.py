@@ -4,7 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from datetime import time as clock
 from typing import Callable
 
-from hybrid.levels import Levels, compute_levels, fetch_bars, us_open_ms
+from hybrid.levels import Levels, compute_levels, fetch_bars, us_open_ms, zones
 from market_calendar import us_market_holidays
 
 logger = logging.getLogger("hybrid")
@@ -15,14 +15,15 @@ MAX_FEE_R = 0.25  # phí vượt mức này thì mã chỉ nên dùng để xem 
 STOP_ATR = 1.5
 PART_LIMIT = 3500  # Telegram giới hạn 4096 ký tự mỗi tin
 NAMES = {
-    "PDH": "đỉnh hôm qua", "PDL": "đáy hôm qua", "AH": "đỉnh Á", "AL": "đáy Á", "LH": "đỉnh Âu", "LL": "đáy Âu",
+    "PDH": "Previous Day High", "PDL": "Previous Day Low", "AH": "Asian Session High", "AL": "Asian Session Low",
+    "LH": "European Session High", "LL": "European Session Low",
     "VAH": "VAH", "POC": "POC", "VAL": "VAL", "VWAP": "VWAP",
 }  # fmt: skip
 ZONES = {
-    "inside": "🟦 TRONG vùng giá trị: ưu tiên hồi quy",
-    "above": "🔼 TRÊN vùng giá trị: ưu tiên theo xu hướng",
-    "below": "🔽 DƯỚI vùng giá trị: ưu tiên theo xu hướng",
-    "": "Chưa đủ dữ liệu vùng giá trị",
+    "inside": "🟦 trong Value Area (prioritize Mean Reversion)",
+    "above": "🔼 trên Value Area (prioritize Trends)",
+    "below": "🔽 dưới Value Area (prioritize Trends)",
+    "": "chưa đủ dữ liệu Value Area",
 }
 
 
@@ -55,20 +56,24 @@ def header(now: datetime) -> str:
 
 
 def symbol_block(base: str, lv: Levels, fmt: Callable[[float], str], fee_rate: float) -> str:
-    m = {k: fmt(v) for k, v in lv.marks.items()}
-    lines = [f"<b>{base} {fmt(lv.price)}</b>", ZONES[lv.zone]]
-    if "VAH" in m:
-        lines.append(f"VAH {m['VAH']} | POC {m['POC']} | VAL {m['VAL']}")
-    if "PDH" in m:
-        lines.append(f"Hôm qua: {m['PDH']} / {m['PDL']}")
-    sessions = [f"{name}: {m[k + 'H']} / {m[k + 'L']}" for k, name in (("A", "Á"), ("L", "Âu")) if k + "H" in m]
-    if sessions:
-        lines.append(" | ".join(sessions))
-    if "VWAP" in m:
-        lines.append(f"VWAP {m['VWAP']}")
-    lines.append(f"ATR 15m: {lv.atr_now / lv.price:.2%}, giờ Mỹ thường {lv.atr_us / lv.price:.2%}")
-    name, dist = lv.nearest()
-    lines.append(f"Gần nhất: {NAMES[name]}, cách {dist:.1f} ATR")
+    """Hộp giá: High/Low là vùng gần nhất trên/dưới giá, cùng cách gộp mốc với cảnh báo chạm vùng."""
+
+    def where(zone) -> str:
+        lo, hi, names = zone
+        return f"{fmt(lo) if lo == hi else f'{fmt(lo)} - {fmt(hi)}'} ({' + '.join(NAMES[n] for n in names)})"
+
+    found, m = zones(lv), {k: fmt(v) for k, v in lv.marks.items()}
+    above, below = [z for z in found if z[0] > lv.price], [z for z in found if z[1] < lv.price][::-1]
+    lines = [f"<b>{base} {fmt(lv.price)}</b> {ZONES[lv.zone]}"]
+    lines += [f"📍 Đang ở vùng {where(z)}" for z in found if z[0] <= lv.price <= z[1]]
+    lines.append(f"🔺 High <b>{where(above[0])}</b>, cách {(above[0][0] - lv.price) / lv.atr_us:.1f} ATR" if above else "🔺 High: không có, giá trên mọi mốc")
+    lines.append(f"🔻 Low <b>{where(below[0])}</b>, cách {(lv.price - below[0][1]) / lv.atr_us:.1f} ATR" if below else "🔻 Low: không có, giá dưới mọi mốc")
+    if above[1:]:
+        lines.append(f"Trên nữa: {', '.join(map(where, above[1:]))}")
+    if below[1:]:
+        lines.append(f"Dưới nữa: {', '.join(map(where, below[1:]))}")
+    other = [f"{k} {m[k]}" for k in ("POC", "VWAP") if k in m] + ([f"Asian Session {m['AL']} - {m['AH']}"] if "AH" in m else [])
+    lines.append(" | ".join(other + [f"ATR giờ Mỹ {lv.atr_us / lv.price:.2%} (đang {lv.atr_now / lv.price:.2%})"]))
     fee = fee_r(lv, fee_rate)
     if fee > MAX_FEE_R:
         lines.append(f"⚠️ SL {STOP_ATR:g} ATR tốn {fee:.2f}R phí: chỉ nên xem bối cảnh")
