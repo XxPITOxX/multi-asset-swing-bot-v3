@@ -203,3 +203,8 @@ def test_late_brief_uses_the_levels_frozen_at_the_open():
     early = datetime.fromtimestamp(ms(2026, 12, 14, 13, 30) / 1000, UTC)  # trước giờ mở: tính bình thường
     before = bars[bars[:, 0] < ms(2026, 12, 14, 13, 30)]
     assert brief.brief_levels(TRADFI, before, early) == compute_levels(TRADFI, before)
+
+
+def test_zone_label_names_the_trend_direction():
+    assert "Uptrend" in brief.ZONES["above"] and "Downtrend" in brief.ZONES["below"]
+    assert "Mean Reversion" in brief.ZONES["inside"]

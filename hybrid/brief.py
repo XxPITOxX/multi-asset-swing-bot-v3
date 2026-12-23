@@ -22,8 +22,8 @@ NAMES = {
 }  # fmt: skip
 ZONES = {
     "inside": "🟦 trong Value Area (prioritize Mean Reversion)",
-    "above": "🔼 trên Value Area (prioritize Trends)",
-    "below": "🔽 dưới Value Area (prioritize Trends)",
+    "above": "🔼 trên Value Area (prioritize Uptrend)",
+    "below": "🔽 dưới Value Area (prioritize Downtrend)",
     "": "chưa đủ dữ liệu Value Area",
 }
 
