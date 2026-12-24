@@ -55,6 +55,10 @@ def test_touch_is_reported_once_while_candle_is_open(play):
     assert kinds(play(near, near, near)).count("touch") == 1
     assert play((100, 101, 99, 100, 10)) == []
     assert "chạm Low 90.0" in play((92, 92.5, 89.9, 91, 10), forming=True)[0].text
+    # cho nhật ký: cạnh vùng gặp trước, vùng, hướng giá đi tới, ATR
+    assert (found[0].price, found[0].zone, found[0].dir, found[0].atr) == (110.0, (110.0, 110.6), 1, 2.0)
+    low = play((92, 92.5, 89.9, 91, 10), forming=True)[0]
+    assert (low.price, low.dir) == (90.0, -1)
 
 
 def test_level_that_moved_before_us_open_is_reported_again(monkeypatch):
@@ -82,6 +86,7 @@ def test_sweep(play, candles):
 def test_low_sweep_suggests_long(play):
     found = [a for a in play((91, 91.5, 88, 91, 10)) if a.kind == "sweep"]
     assert found[0].stops == (("long", "87.5"),)
+    assert (found[0].price, found[0].zone, found[0].dir) == (91.0, (88.0, 88.0), -1)
 
 
 def test_falling_back_after_hours_above_is_not_a_sweep(play):
@@ -109,6 +114,7 @@ def test_balance_after_push(play):
     found = [a for a in play(PUSH, *SMALL) if a.kind == "balance"]
     assert len(found) == 1 and found[0].loud and "108.2 - 109.9" in found[0].text
     assert found[0].stops == (("long", "107.7"), ("short", "110.4"))
+    assert found[0].zone == (108.2, 109.9) and found[0].dir == 1
     assert "trade:short:BTC:110.4" in str(order_buttons("BTC", found[0].stops))
     data = order_buttons("BTC", found[0].stops, found[0].ts)[0][1][1]
     assert data == f"trade:short:BTC:110.4:{found[0].ts // 1000}" and len(data.encode()) <= 64  # Telegram giới hạn 64 byte
@@ -157,7 +163,10 @@ def test_monitor_skips_old_news_and_logs(monkeypatch, tmp_path):
     assert [("Sweep Previous Day Low" in t, silent) for t, silent in sent if "Sweep" in t] == [(True, False)]
     assert [silent for t, silent in sent if "chạm" in t] == [False]
     assert len((tmp_path / "a.jsonl").read_text(encoding="utf-8").splitlines()) == len(sent)
-    assert json.loads((tmp_path / "a.jsonl").read_text(encoding="utf-8").splitlines()[0])["symbol"] == "BTC"
+    rows = [json.loads(x) for x in (tmp_path / "a.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert rows[0]["symbol"] == "BTC"
+    sweep = next(r for r in rows if r["kind"] == "sweep")
+    assert sweep["stops"] == [["long", 87.5]] and (sweep["lo"], sweep["dir"], sweep["atr"]) == (88.0, -1, 2.0)
 
 
 def test_touch_in_last_seconds_of_a_candle_is_not_lost(monkeypatch, tmp_path):

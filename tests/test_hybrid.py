@@ -225,6 +225,8 @@ def test_full_life_of_a_trade(client, side, s):
     assert not client.tracked and not ex.orders
     row = json.loads(client.cfg.state_file.with_name("hybrid_trades.jsonl").read_text())
     assert row["net_usdt"] == 75 and row["source"] == "telegram"
+    assert (row["sl"], row["pnl"], row["fees"], row["funding"]) == (100 - s * 2, 80, -5, 0)  # SL ban đầu, không phải SL đuổi
+    assert row["closed_ts"] >= row["opened_ts"]
 
 
 def test_rejected_stop_closes_the_position(client):

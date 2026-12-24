@@ -8,10 +8,10 @@ import time
 from dataclasses import replace
 from datetime import datetime, timezone
 
-from hybrid import brief, risk
+from hybrid import brief, journal, risk
 from hybrid.alerts import Monitor, session_start
 from hybrid.client import Event, HybridClient, short
-from hybrid.config import HybridConfig
+from hybrid.config import ALERTS_FILE, HybridConfig
 from hybrid.levels import MAX_STOP_ATR, auto_stop, compute_levels, fetch_bars
 from hybrid.risk import OrderError, OrderRequest
 from hybrid.telegram import Incoming, Telegram
@@ -19,7 +19,8 @@ from hybrid.telegram import Incoming, Telegram
 logger = logging.getLogger("hybrid")
 STATUS, PNL, PAUSE, RESUME = "📊 Trạng thái", "💰 PnL", "⏸ Tạm dừng", "▶️ Mở lại"
 CLOSE_ALL, HELP, BRIEF = "🧯 Đóng hết", "❓ Trợ giúp", "📰 Bản tin"
-WATCH = "🔔 Cảnh báo"
+WATCH, JOURNAL = "🔔 Cảnh báo", "📒 Nhật ký"
+JOURNAL_DAYS, JOURNAL_MAX_DAYS = 7, 30
 MAX_DRIFT_R = 0.25  # giá chạy quá 1/4 R từ lúc xem kế hoạch thì phải xác nhận lại
 FEE_WARNING_R = 0.25
 STALE_ALERT_SECONDS = 15 * 60  # nút LONG/SHORT của cảnh báo cũ hơn mức này bị từ chối: setup thường đã chạy xong
@@ -35,10 +36,11 @@ class App:
         self._failing_since = 0.0
         self._failure_told = False
         self._brief_thread: threading.Thread | None = None
+        self._journal_thread: threading.Thread | None = None
         self._brief_done: queue.Queue = queue.Queue()  # (ngày, mã gợi ý) do luồng bản tin báo về
         self._brief_retry_at = 0.0
         symbols = {short(s): s for s in client.valid_watchlist}
-        alerts_file = cfg.base.state_file.with_name("hybrid_alerts.jsonl")
+        alerts_file = cfg.base.state_file.with_name(ALERTS_FILE)
         self.monitor = Monitor(client.kinds(), lambda base, x: client.fmt(symbols[base], x), tg.send, alerts_file)
 
     # ---------------------------------------------------------------- vòng chính
@@ -126,6 +128,26 @@ class App:
         self._brief_thread.start()
         return True
 
+    def start_journal(self, days: int) -> None:
+        """Nhật ký tải nến 1 phút nên chạy ở luồng riêng. Luồng này chỉ đọc file log và nến công khai."""
+        if self._journal_thread and self._journal_thread.is_alive():
+            self.tg.send("Nhật ký đang được tổng hợp, chờ chút.", silent=True)
+            return
+        self.tg.send(f"Đang chấm nhật ký {days} ngày, mất khoảng một phút...", silent=True)
+
+        def work() -> None:
+            try:
+                parts = journal.build_report(self.cfg.base.state_file.parent, self.cfg, days, datetime.now(timezone.utc))
+            except Exception as exc:
+                logger.exception("Không tạo được nhật ký")
+                self.tg.send(f"Chưa tạo được nhật ký ({type(exc).__name__}). Thử lại sau ít phút.")
+                return
+            for part in parts:
+                self.tg.send(part)
+
+        self._journal_thread = threading.Thread(target=work, daemon=True)
+        self._journal_thread.start()
+
     # ---------------------------------------------------------------- mã được canh
     @staticmethod
     def today() -> str:
@@ -185,6 +207,9 @@ class App:
             self.start_brief()
         elif text == WATCH or word == "watch":
             self.show_watch()
+        elif text == JOURNAL or word == "journal":
+            days = int(words[1]) if len(words) > 1 and words[1].isdigit() else JOURNAL_DAYS
+            self.start_journal(min(max(days, 1), JOURNAL_MAX_DAYS))
         elif text == PAUSE or word == "pause":
             self.client.set_paused(True)
             self.tg.send("⏸ Đã dừng nhận lệnh mở mới. Vị thế đang có và lệnh tay vẫn được giữ SL/TP.", keyboard=self.keyboard())
@@ -343,7 +368,7 @@ class App:
         self.tg.send("\n".join(lines), keyboard=self.keyboard())
 
     def keyboard(self) -> list:
-        return [[STATUS, PNL], [RESUME if self.client.paused else PAUSE, CLOSE_ALL], [BRIEF, WATCH], [HELP]]
+        return [[STATUS, PNL], [RESUME if self.client.paused else PAUSE, CLOSE_ALL], [BRIEF, WATCH], [JOURNAL, HELP]]
 
     @staticmethod
     def position_buttons(symbol: str) -> list:
@@ -355,5 +380,6 @@ class App:
             "Bạn bấm xác nhận thì lệnh mới được đặt, kèm SL và TP.\n"
             "Cảnh báo có nút LONG/SHORT: bấm là hiện luôn kế hoạch, không cần gõ.\n"
             "Lệnh bạn vào thẳng trên Binance cũng được gắn SL/TP sau vài giây.\n"
-            "Bản tin đầu phiên tự gửi lúc 20h30 các ngày trong tuần (20h00 khi Mỹ vào giờ mùa hè)."
+            "Bản tin đầu phiên tự gửi lúc 20h30 các ngày trong tuần (20h00 khi Mỹ vào giờ mùa hè).\n"
+            f"{JOURNAL} (hoặc <code>/journal 30</code>): chấm điểm các lệnh đã đóng và so với việc vào mọi cảnh báo theo luật."
         )

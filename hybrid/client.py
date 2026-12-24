@@ -19,7 +19,7 @@ from typing import Optional
 from config import classify_asset_category
 from exchange_client import PENDING_ENTRY_TIMEOUT_SECONDS, MultiAssetFuturesClientV3
 from hybrid import risk
-from hybrid.config import HybridConfig
+from hybrid.config import TRADES_FILE, HybridConfig
 from hybrid.risk import OrderError, OrderRequest, side_sign
 from risk_guard import is_blocked, update_daily_guard
 
@@ -276,7 +276,7 @@ class HybridClient(MultiAssetFuturesClientV3):
 
     def _new_state(self, symbol: str, side: str, entry: float, qty: float, sl: float, source: str) -> dict:
         return {
-            "symbol": symbol, "side": side, "entry": entry, "qty": qty, "init_qty": qty, "sl": sl, "sl_id": "",
+            "symbol": symbol, "side": side, "entry": entry, "qty": qty, "init_qty": qty, "sl": sl, "init_sl": sl, "sl_id": "",
             "r_dist": abs(entry - sl), "risk_usdt": qty * risk.loss_per_unit(entry, sl, self.h.fee_rate),
             "legs": [], "custom_tp2": None, "be_done": False, "risk_cut": False, "source": source, "opened_ts": time.time(),
             "confirmed": True,
@@ -666,9 +666,10 @@ class HybridClient(MultiAssetFuturesClientV3):
         if st["confirmed"]:
             title = f"<b>{short(symbol)} {st['side']} đã đóng</b>"
             try:
-                net = sum(self.income(st["opened_ts"] - 5, symbol).values())
+                income = self.income(st["opened_ts"] - 5, symbol)
+                net = sum(income.values())
                 r = net / st["risk_usdt"]
-                self._journal(st, net, r)
+                self._journal(st, income, r)
                 events.append(Event(f"{'🟢' if net >= 0 else '🔴'} {title}: {net:+,.2f} USDT ({r:+.2f}R), đã trừ phí."))
             except Exception as exc:
                 logger.warning(f"[{symbol}] Chưa đọc được PnL: {exc}")
@@ -676,13 +677,17 @@ class HybridClient(MultiAssetFuturesClientV3):
         self._trail_at.pop(symbol, None)
         self._delete_symbol_state(symbol)
 
-    def _journal(self, st: dict, net: float, r: float) -> None:
+    def _journal(self, st: dict, income: dict[str, float], r: float) -> None:
+        """Một dòng cho mỗi lệnh đã đóng; `hybrid.journal` đọc lại để chấm điểm. SL là mức ban đầu, trước mọi lần dời."""
+        sl = st.get("init_sl", st["entry"] - side_sign(st["side"]) * st["r_dist"])
         row = {
             "closed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "symbol": short(st["symbol"]),
-            "side": st["side"], "source": st["source"], "entry": st["entry"], "qty": st["init_qty"],
-            "risk_usdt": round(st["risk_usdt"], 2), "opened_ts": int(st["opened_ts"]), "net_usdt": round(net, 2), "r": round(r, 2),
+            "side": st["side"], "source": st["source"], "entry": st["entry"], "qty": st["init_qty"], "sl": sl,
+            "risk_usdt": round(st["risk_usdt"], 2), "opened_ts": int(st["opened_ts"]), "closed_ts": int(time.time()),
+            "net_usdt": round(sum(income.values()), 2), "r": round(r, 2), "pnl": round(income["REALIZED_PNL"], 2),
+            "fees": round(income["COMMISSION"], 2), "funding": round(income["FUNDING_FEE"], 2),
         }  # fmt: skip
-        with open(self.cfg.state_file.with_name("hybrid_trades.jsonl"), "a", encoding="utf-8") as f:
+        with open(self.cfg.state_file.with_name(TRADES_FILE), "a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
 
     def income(self, since_ts: float, symbol: str = "") -> dict[str, float]:

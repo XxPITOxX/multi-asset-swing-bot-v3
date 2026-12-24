@@ -93,5 +93,10 @@ Người đọc chart và quyết định, bot lo khối lượng, SL/TP, khóa 
 - Lỗ 3% trong ngày: đóng hết và đóng mọi lệnh mới tới 7h sáng VN, kể cả sau khi khởi động lại.
 - Bản tin đầu phiên lúc 20h30 VN các ngày trong tuần (20h00 khi Mỹ vào giờ mùa hè), hoặc gõ `/brief`: hộp High/Low, Previous Day High/Low, Asian/European Session High/Low, VAH/POC/VAL, VWAP, ATR. Mốc tính từ nến Binance thật, kể cả khi chạy demo.
 - Cảnh báo từ giờ bản tin tới 0h cho các mã đang chọn (nút 🔔, mặc định là 3 mã gợi ý trong bản tin). Im lặng: Push. Có chuông: chạm High/Low của hộp (chỉ khi giá đã chạm, mỗi vùng một lần mỗi buổi), Liquidity Sweep, Balance. Chạy lại trên 155 buổi tối: khoảng 14 tin/tối với 3 mã, 5 tin có chuông. Cảnh báo chỉ nhắc mở chart, chưa chứng minh được lợi thế.
+- Nhật ký (nút 📒 hoặc `/journal [ngày]`, tối đa 30; trên VPS: `python -m hybrid.journal 7`), mục đích là kiểm chứng tiếp ý trên. Chỉ đọc `hybrid_trades.jsonl`, `hybrid_alerts.jsonl` và nến công khai, nên chạy song song với bot vẫn an toàn.
+  - Từng lệnh: R thật, giá đã chạy bao nhiêu ATR trong 1 giờ trước khi vào (≥1.5 là đuổi giá), cảnh báo đã bao nhiêu phút, có đảo chiều ngay sau lệnh trước không.
+  - Thói quen: giữ lệnh lỗ / lệnh lời bao lâu, ngày nhiều lệnh so với ngày ít lệnh.
+  - Quản lý lệnh: cùng điểm vào, nếu để bot giữ tới cuối thì được bao nhiêu R.
+  - Shadow: vào mọi cảnh báo theo luật cố định (Sweep đánh đảo chiều, Balance vào khi nến đóng ngoài hộp, chạm vùng đánh ngược hoặc theo hướng), cùng cách quản lý lệnh, giả lập trên nến 1 phút. Nến chạm cả SL lẫn TP thì tính SL. Chưa tính funding.
 
 Cài đặt: điền `TELEGRAM_BOT_TOKEN`, chạy `python hybrid_bot.py --telegram-id`, điền `TELEGRAM_USER_ID`, rồi `python hybrid_bot.py`.

@@ -3,6 +3,10 @@ from dataclasses import dataclass, replace
 
 from config import BASE_DIR, MultiBotV3Config, _get_symbols
 
+# Nhật ký, nằm cạnh file trạng thái. Bot chỉ ghi thêm dòng; `hybrid.journal` đọc để chấm điểm.
+TRADES_FILE = "hybrid_trades.jsonl"
+ALERTS_FILE = "hybrid_alerts.jsonl"
+
 
 @dataclass(frozen=True)
 class HybridConfig:

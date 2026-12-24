@@ -41,6 +41,11 @@ class Alert:
     text: str
     loud: bool
     stops: tuple[tuple[str, str], ...] = ()  # (long/short, SL theo cấu trúc hoặc rỗng để bot tự tính) cho nút vào lệnh
+    # Cho nhật ký (hybrid.journal): giá tham chiếu, vùng hoặc hộp giá, hướng giá đi tới vùng (1 từ dưới lên, -1 từ trên xuống)
+    price: float = 0.0
+    zone: tuple[float, float] = (0.0, 0.0)
+    dir: int = 0
+    atr: float = 0.0
 
 
 def order_buttons(base: str, stops: tuple[tuple[str, str], ...], ts_ms: int = 0) -> Optional[list]:
@@ -94,10 +99,12 @@ class Detector:
         for lo, hi, names in found:
             if bar[3] <= hi and bar[2] >= lo and not set(names) <= set(self._touched):
                 self._touched.update({n: lv.marks[n] for n in names})
-                what = "🔺 {} chạm High" if before < lo else "🔻 {} chạm Low" if before > hi else "📍 {} đang ở vùng"
+                way = 1 if before < lo else -1 if before > hi else 0
+                what = {1: "🔺 {} chạm High", -1: "🔻 {} chạm Low", 0: "📍 {} đang ở vùng"}[way]
                 where = self.fmt(lo) if lo == hi else f"{self.fmt(lo)} - {self.fmt(hi)}"
                 text = f"<b>{what.format(self.base)} {where}</b>\n{label(names)}. Giá hiện tại {self.fmt(bar[4])}, mở chart xem."
-                alerts.append(Alert("touch", int(bar[0]), text, True, (("long", ""), ("short", ""))))
+                edge = lo if way > 0 else hi if way < 0 else float(bar[4])
+                alerts.append(Alert("touch", int(bar[0]), text, True, (("long", ""), ("short", "")), edge, (lo, hi), way, float(lv.atr_us)))
 
     def _check_closed(self, bars: np.ndarray, i: int, lv: Levels, found, alerts: list[Alert]) -> None:
         t, o, h, lo, c, vol = bars[i, :6]
@@ -127,7 +134,7 @@ class Detector:
                 alerts.append(Alert("sweep", done, (
                     f"🪤 <b>{self.base} Liquidity Sweep {label(names)}</b> (đóng nến quay lại)\nRâu tới {self.fmt(extreme)}, đóng {self.fmt(c)}\n"
                     f"Chart xác nhận đảo chiều thì {order.upper()}, SL {self.fmt(stop)}"
-                ), True, ((order, self._plain(stop)),)))  # fmt: skip
+                ), True, ((order, self._plain(stop)),), float(c), (extreme, extreme), side, unit))  # fmt: skip
 
         # Push: nến rộng VÀ khối lượng lớn
         body, size = c - o, h - lo
@@ -140,7 +147,7 @@ class Detector:
                 alerts.append(Alert("push", done, (
                     f"{'🚀' if side > 0 else '🔻'} <b>{self.base} Push {'lên' if side > 0 else 'xuống'}</b> gần {label(at)}\n"
                     f"Nến {size / unit:.1f} ATR, volume x{vol / bars[i - 20 : i, 5].mean():.1f}. Đừng đuổi theo, chờ Balance."
-                ), False))  # fmt: skip
+                ), False, (), float(c), (float(lo), float(h)), side, unit))  # fmt: skip
             return
 
         # Balance: ba nến sau Push có thân hẹp dần, sát vùng quan trọng
@@ -160,7 +167,7 @@ class Detector:
                 f"⏳ <b>{self.base} đang Balance</b> sau Push {'lên' if self._push[1] > 0 else 'xuống'}, sát {label(at)}\n"
                 f"Hộp {self.fmt(bottom)} - {self.fmt(top)}. Mở chart chờ Decision.\n"
                 f"Phá lên: LONG, SL {self.fmt(bottom - pad)}\nPhá xuống: SHORT, SL {self.fmt(top + pad)}"
-            ), True, (("long", self._plain(bottom - pad)), ("short", self._plain(top + pad)))))  # fmt: skip
+            ), True, (("long", self._plain(bottom - pad)), ("short", self._plain(top + pad))), float(c), (bottom, top), self._push[1], unit))  # fmt: skip
 
     def _plain(self, price: float) -> str:
         return self.fmt(price).replace(",", "")  # để gắn vào nút vào lệnh
@@ -249,8 +256,10 @@ class Monitor:
         return rows
 
     def _log(self, base: str, alert: Alert) -> None:
+        stops = [[side, float(sl) if sl else None] for side, sl in alert.stops]
         row = {"ts": alert.ts, "at": datetime.fromtimestamp(alert.ts / 1000, VN).isoformat(timespec="minutes"),
-               "symbol": base, "kind": alert.kind, "text": alert.text}  # fmt: skip
+               "symbol": base, "kind": alert.kind, "text": alert.text, "price": alert.price, "lo": alert.zone[0],
+               "hi": alert.zone[1], "dir": alert.dir, "atr": alert.atr, "stops": stops}  # fmt: skip
         with open(self.log_file, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
