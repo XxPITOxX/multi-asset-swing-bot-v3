@@ -309,7 +309,7 @@ class App:
 
     def propose(self, req: OrderRequest, hint: float | None = None) -> None:
         note = ""
-        if req.sl is None:
+        if req.sl is None and req.sl_pct is None:
             req, note = self.fill_stop(req, hint)
         p = self.client.make_plan(req)
         f = lambda x: self.client.fmt(p.symbol, x)  # noqa: E731
@@ -324,11 +324,14 @@ class App:
         q1, q2, rest = p.legs
         if q1:
             lines.append(f"TP1 {f(p.tp1)} ({q1:g}), khớp xong SL còn {self.cfg.tp1_stop_r:g}R, tới {self.cfg.breakeven_r:g}R thì hòa vốn")
-        if q2:
+        if q2 and not self.cfg.split_tp:
+            lines.append(f"TP {f(p.tp2)} cho cả lệnh. Giá tới {self.cfg.tp1_r:g}R thì SL còn {self.cfg.tp1_stop_r:g}R, "
+                         f"tới {self.cfg.breakeven_r:g}R thì hòa vốn")  # fmt: skip
+        elif q2:
             lines.append(f"TP2 {f(p.tp2)} ({q2:g})")
         if rest:
             lines.append(f"Còn lại {rest:g}: SL đuổi theo {self.cfg.trail_bars} nến 15m")
-        if p.custom_tp2 and not (q1 and q2):
+        if self.cfg.split_tp and p.custom_tp2 and not (q1 and q2):
             lines.append("⚠️ Khối lượng quá nhỏ để chia ba phần như thường lệ.")
         if p.fee_r > FEE_WARNING_R:
             lines.append(f"⚠️ SL quá ngắn: riêng phí đã mất {p.fee_r:.2f}R mỗi lệnh.")

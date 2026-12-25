@@ -211,7 +211,7 @@ class HybridClient(MultiAssetFuturesClientV3):
         self._check_can_open(symbol)
 
         entry = self.price(symbol)
-        sl = self.round_price(symbol, req.sl)
+        sl = self.round_price(symbol, req.sl if req.sl is not None else entry * (1 - side_sign(req.side) * req.sl_pct))
         risk.check_levels(req.side, entry, sl, req.tp2, self.h.tp1_r)
         w = self.wallet()
         lev, bracket = self.get_effective_leverage_and_max_notional(symbol)
@@ -222,12 +222,17 @@ class HybridClient(MultiAssetFuturesClientV3):
         min_notional, min_qty = self.get_symbol_limits(symbol)
         qty = risk.floor_step(raw, step)
         if qty < min_qty or qty * entry < min_notional:
-            raise OrderError(f"Khối lượng {qty:g} quá nhỏ so với mức tối thiểu của sàn ({min_notional:g} USDT).")
+            smallest = risk.ceil_step(max(min_qty, min_notional / entry), step)
+            least = smallest * risk.loss_per_unit(entry, sl, self.h.fee_rate)
+            raise OrderError(
+                f"Lệnh nhỏ nhất sàn cho phép ({smallest:g} {req.base} ≈ {smallest * entry:,.2f} USDT) chạm SL sẽ lỗ {least:,.2f} USDT "
+                f"({least / w['equity']:.2%} vốn), quá mức {risk_pct:.2%}. Chọn SL gần hơn hoặc mã khác."
+            )
         sign, dist = side_sign(req.side), abs(entry - sl)
         loss = qty * risk.loss_per_unit(entry, sl, self.h.fee_rate)
         return Plan(
             symbol=symbol, side=req.side, entry=entry, sl=sl, qty=qty,
-            legs=risk.split_legs(qty, entry, step, min_qty, min_notional),
+            legs=self._split(symbol, qty, entry),
             tp1=entry + sign * self.h.tp1_r * dist, tp2=req.tp2 or entry + sign * self.h.tp2_r * dist,
             custom_tp2=req.tp2, risk_usdt=loss, risk_pct=loss / w["equity"], notional=qty * entry,
             margin=qty * entry / lev, fee_r=risk.fee_in_r(entry, sl, self.h.fee_rate), capped=capped,
@@ -289,9 +294,18 @@ class HybridClient(MultiAssetFuturesClientV3):
         st["legs"] = self._build_legs(st)
         self.save()
 
+    def _split(self, symbol: str, qty: float, entry: float) -> tuple[float, float, float]:
+        """(TP1, TP2, phần SL đuổi). Mặc định một TP cho cả lệnh: tài khoản nhỏ chia ba thì mỗi phần dưới mức tối thiểu của sàn."""
+        if not self.h.split_tp:
+            return 0.0, qty, 0.0
+        min_notional, min_qty = self.get_symbol_limits(symbol)
+        return risk.split_legs(qty, entry, self.amount_step(symbol), min_qty, min_notional)
+
+    def _tp(self, leg: dict) -> str:
+        return f"TP{leg['n']}" if self.h.split_tp else "TP"
+
     def _build_legs(self, st: dict) -> list[dict]:
-        min_notional, min_qty = self.get_symbol_limits(st["symbol"])
-        q1, q2, _ = risk.split_legs(st["qty"], st["entry"], self.amount_step(st["symbol"]), min_qty, min_notional)
+        q1, q2, _ = self._split(st["symbol"], st["qty"], st["entry"])
         sign = side_sign(st["side"])
         tp1 = st["entry"] + sign * self.h.tp1_r * st["r_dist"]
         tp2 = st["custom_tp2"] or st["entry"] + sign * self.h.tp2_r * st["r_dist"]
@@ -317,12 +331,12 @@ class HybridClient(MultiAssetFuturesClientV3):
                 if side_sign(st["side"]) * (price - leg["price"]) >= 0:
                     self._close_market(st["symbol"], st["side"], leg["qty"])
                     leg.update(status="open", id="market")
-                    notes.append(f"giá đã qua TP{leg['n']} nên chốt phần đó theo thị trường")
+                    notes.append(f"giá đã qua {self._tp(leg)} nên chốt phần đó theo thị trường")
                 else:
                     order = self._place_tp(st, leg)
                     leg.update(status="open", id=str(order.get("id")))
             except Exception as exc:
-                logger.warning(f"[{st['symbol']}] Chưa đặt được TP{leg['n']}: {exc}")
+                logger.warning(f"[{st['symbol']}] Chưa đặt được {self._tp(leg)}: {exc}")
             self.save()
         return notes
 
@@ -345,7 +359,7 @@ class HybridClient(MultiAssetFuturesClientV3):
             order = self.exchange.fetch_order(leg["id"], symbol)
             return float(order.get("average") or order.get("price") or leg["price"])
         except Exception as exc:
-            logger.warning(f"[{symbol}] Chưa đọc được giá khớp TP{leg['n']}: {exc}")
+            logger.warning(f"[{symbol}] Chưa đọc được giá khớp {self._tp(leg)}: {exc}")
             return leg["price"]
 
     def _cut_risk(self, st: dict, pos: dict, sls: list[dict]) -> bool:
@@ -547,7 +561,7 @@ class HybridClient(MultiAssetFuturesClientV3):
                 self.save()
                 fill = self._fill_price(symbol, leg)
                 planned = "" if abs(fill - leg["price"]) < 1e-9 else f" (đặt {self.fmt(symbol, leg['price'])})"
-                events.append(Event(f"🎯 {name} khớp TP{leg['n']}: {leg['qty']:g} @ {self.fmt(symbol, fill)}{planned}. Còn {qty:g}.", symbol))
+                events.append(Event(f"🎯 {name} khớp {self._tp(leg)}: {leg['qty']:g} @ {self.fmt(symbol, fill)}{planned}. Còn {qty:g}.", symbol))
         missing = [x for x in st["legs"] if x["status"] == "open" and x["id"] not in live]
         # TP là lệnh limit nên có thể khớp từng phần: phần đó không phải người dùng đổi khối lượng
         mine = {x["id"] for x in st["legs"] if x["status"] == "open"}
@@ -562,7 +576,7 @@ class HybridClient(MultiAssetFuturesClientV3):
 
         for leg in missing:
             leg["status"] = "cancelled"
-            events.append(Event(f"✋ {name}: TP{leg['n']} đã bị hủy trên sàn, bot không đặt lại.", symbol))
+            events.append(Event(f"✋ {name}: {self._tp(leg)} đã bị hủy trên sàn, bot không đặt lại.", symbol))
         if changed:
             scale = qty / st["qty"]
             st["entry"] = pos["entry"]
@@ -712,7 +726,7 @@ class HybridClient(MultiAssetFuturesClientV3):
         s, icon = st["symbol"], {"pending": "⏳", "open": "⏺", "done": "✅", "cancelled": "✖️"}
         lines = [f"Vào {self.fmt(s, st['entry'])} | KL {st['qty']:g} | SL <b>{self.fmt(s, st['sl'])}</b>"]
         if st["legs"]:
-            lines.append(" | ".join(f"TP{x['n']} {self.fmt(s, x['price'])} ({x['qty']:g}) {icon[x['status']]}" for x in st["legs"]))
+            lines.append(" | ".join(f"{self._tp(x)} {self.fmt(s, x['price'])} ({x['qty']:g}) {icon[x['status']]}" for x in st["legs"]))
         if any(x["n"] == 1 for x in st["legs"]):
             lines.append("Phần còn lại: SL đuổi sau khi hết TP")
         lines.append(f"Rủi ro ban đầu ≈ {st['risk_usdt']:,.2f} USDT")

@@ -1,13 +1,13 @@
 """Phép tính thuần (không gọi mạng): đọc lệnh người dùng gõ, khối lượng, TP, hòa vốn."""
 import re
 from dataclasses import dataclass
-from decimal import ROUND_DOWN, Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Optional
 
 MAX_SL_DISTANCE = 0.10  # SL xa hơn 10% gần như chắc chắn là gõ nhầm số
 USAGE = (
-    "Cú pháp: <code>/long BTC</code> (bot tự tính SL) hoặc <code>/long BTC sl 98500</code>\n"
-    "Tùy chọn thêm: <code>tp 101000</code> (mốc TP2), <code>risk 0.3</code> (% vốn)"
+    "Cú pháp: <code>/long BTC</code> (bot tự tính SL), <code>/long BTC sl 98500</code> hoặc <code>/short ANT sl 1.5%</code> (SL cách giá vào 1.5%)\n"
+    "Tùy chọn thêm: <code>tp 101000</code> (mốc TP), <code>risk 1</code> (% vốn mất nếu chạm SL)"
 )
 
 
@@ -19,9 +19,10 @@ class OrderError(ValueError):
 class OrderRequest:
     side: str
     base: str
-    sl: Optional[float] = None  # None: bot tự tính trước khi lập kế hoạch
+    sl: Optional[float] = None  # None (và không có sl_pct): bot tự tính trước khi lập kế hoạch
     tp2: Optional[float] = None
     risk_pct: Optional[float] = None
+    sl_pct: Optional[float] = None  # SL cách giá vào theo tỷ lệ (0.015 = 1.5%), tính lại theo giá lúc bấm xác nhận
 
 
 def parse_order(text: str) -> OrderRequest:
@@ -32,11 +33,14 @@ def parse_order(text: str) -> OrderRequest:
     for key, raw in zip(words[2::2], words[3::2]):
         if key not in ("sl", "tp", "risk") or key in opts:
             raise OrderError(USAGE)
-        if not re.fullmatch(r"\d+(\.\d+)?", raw) or float(raw) <= 0:
-            raise OrderError(f"Số sau “{key}” không đọc được. Dùng dấu chấm cho phần lẻ, không ngăn hàng nghìn (vd 98500.5).")
-        opts[key] = float(raw)
+        pct = key == "sl" and raw.endswith("%")
+        number = raw[:-1] if pct else raw
+        if not re.fullmatch(r"\d+(\.\d+)?", number) or float(number) <= 0:
+            raise OrderError(f"Số sau “{key}” không đọc được. Dùng dấu chấm cho phần lẻ, không ngăn hàng nghìn (vd 98500.5 hoặc 1.5%).")
+        opts["sl_pct" if pct else key] = float(number) / 100 if pct else float(number)
     risk_pct = opts["risk"] / 100 if "risk" in opts else None
-    return OrderRequest(words[0].upper(), words[1].upper().removesuffix("USDT"), opts.get("sl"), opts.get("tp"), risk_pct)
+    base = words[1].upper().removesuffix("USDT")
+    return OrderRequest(words[0].upper(), base, opts.get("sl"), opts.get("tp"), risk_pct, opts.get("sl_pct"))
 
 
 def side_sign(side: str) -> int:
@@ -50,12 +54,17 @@ def check_levels(side: str, entry: float, sl: float, tp2: Optional[float], tp1_r
     if dist / entry > MAX_SL_DISTANCE:
         raise OrderError(f"SL {sl:,.10g} cách giá {entry:,.10g} tới {dist / entry:.1%}. Kiểm tra lại số vừa gõ.")
     if tp2 is not None and sign * (tp2 - entry) <= tp1_r * dist:
-        raise OrderError(f"TP {tp2:,.10g} phải xa hơn TP1 (mức {tp1_r:g}R = {entry + sign * tp1_r * dist:,.10g}).")
+        raise OrderError(f"TP {tp2:,.10g} phải xa hơn mức {tp1_r:g}R = {entry + sign * tp1_r * dist:,.10g}.")
 
 
 def floor_step(qty: float, step: float) -> float:
     s = Decimal(str(step))
     return float((Decimal(str(qty)) / s).to_integral_value(ROUND_DOWN) * s)
+
+
+def ceil_step(qty: float, step: float) -> float:
+    s = Decimal(str(step))
+    return float((Decimal(str(qty)) / s).to_integral_value(ROUND_UP) * s)
 
 
 def loss_per_unit(entry: float, sl: float, fee_rate: float) -> float:

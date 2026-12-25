@@ -1,5 +1,6 @@
 """Bot hybrid trên sàn giả lập và Telegram giả (không gọi mạng)."""
 import json
+from dataclasses import replace
 import time
 
 import ccxt
@@ -127,7 +128,7 @@ class Exchange:
 @pytest.fixture
 def hcfg(cfg, tmp_path):
     cfg.watchlist, cfg.state_file = [BTC, ETH], tmp_path / "hybrid_state.json"
-    return HybridConfig(base=cfg, telegram_token="t", telegram_user_id=7)
+    return HybridConfig(base=cfg, telegram_token="t", telegram_user_id=7, split_tp=True, risk_pct=0.005, max_risk_pct=0.01)  # đa số test đi qua cả 3 phần TP
 
 
 def build(hcfg, ex):
@@ -597,3 +598,78 @@ def test_old_alert_button_is_refused(app, monkeypatch):
     assert "20 phút" in app.tg.sent[-1][0]
     app.handle(Incoming(f"trade:long:BTC:97.5:{int(now - 60)}", True, 9))
     assert "0.50%" in app.tg.sent[-1][0]
+
+
+# ---------------------------------------------------------------- một TP cho cả lệnh (mặc định, cho tài khoản nhỏ)
+@pytest.fixture
+def single(hcfg, monkeypatch):
+    monkeypatch.setattr(exchange_client.time, "sleep", lambda s: None)
+    return build(replace(hcfg, split_tp=False), Exchange())
+
+
+@pytest.mark.parametrize("side,s", [("LONG", 1), ("SHORT", -1)])
+def test_one_target_for_the_whole_position(single, side, s):
+    ex = single.exchange
+    open_(single, side, 100 - s * 2)
+    total = abs(ex.qty())
+    assert ex.of("TP") == [(100 + s * 4, total)]  # một lệnh limit ở 2R cho toàn bộ khối lượng
+    assert "TP " in single.describe(single.tracked[BTC]) and "TP1" not in single.describe(single.tracked[BTC])
+
+    ex.go(100 + s * 2)  # 1R: SL còn nửa rủi ro
+    assert "rủi ro còn 0.5R" in run(single) and ex.of("SL")[0][0] == 100 - s * 1
+    ex.go(100 + s * 3)  # 1.5R: hòa vốn
+    assert "hòa vốn" in run(single) and ex.of("SL")[0][0] == pytest.approx(100 + s * 0.12)
+    ex.go(100 + s * 4)
+    assert ex.qty() == 0
+    out = run(single)
+    assert "đã đóng" in out and not single.tracked and not ex.orders  # TP khớp hết thì báo đóng lệnh kèm R
+
+
+def test_one_target_proposal_and_too_small_account(single):
+    tg = FakeTg()
+    a = App(single.h, single, tg)
+    a.propose(OrderRequest("LONG", "BTC", 98.0))
+    text = tg.sent[-1][0]
+    assert "TP 104 cho cả lệnh" in text and "tới 1R thì SL còn 0.5R" in text and "TP1" not in text
+    single.exchange.equity = 20.0  # 0.5% của 20 USDT = 0.10 USDT, chưa đủ cho lệnh 5 USDT nhỏ nhất của sàn
+    with pytest.raises(OrderError, match=r"Lệnh nhỏ nhất sàn cho phép \(0.05 BTC ≈ 5.00 USDT\) chạm SL sẽ lỗ 0.10 USDT \(0.52% vốn\), quá mức 0.50%"):
+        single.make_plan(OrderRequest("LONG", "BTC", 98.0))
+
+
+def test_split_is_opt_in(monkeypatch):
+    monkeypatch.setenv("HYBRID_SPLIT_TP", "")
+    assert not HybridConfig.from_env(require_credentials=False).split_tp
+    monkeypatch.setenv("HYBRID_SPLIT_TP", "1")
+    assert HybridConfig.from_env(require_credentials=False).split_tp
+
+
+def test_percent_stop_is_parsed():
+    assert parse_order("/short ANT sl 1.5%") == OrderRequest("SHORT", "ANT", None, sl_pct=0.015)
+    assert parse_order("/long btc sl 2% tp 105") == OrderRequest("LONG", "BTC", None, 105.0, sl_pct=0.02)
+    for bad in ("/short ANT sl %", "/short ANT sl 1.5%%", "/short ANT tp 2%", "/short ANT risk 1%"):
+        with pytest.raises(OrderError):
+            parse_order(bad)
+
+
+def test_full_account_short_with_stop_one_and_a_half_percent_away(single):
+    """Lệnh dự định trên tài khoản thật: 20 USDT, SHORT cả vốn, SL cách 1.5%, tức mất khoảng 1.5% vốn nếu chạm SL."""
+    c = build(replace(single.h, risk_pct=0.015, max_risk_pct=0.015), single.exchange)
+    c.exchange.equity, c.exchange.prices[BTC] = 20.0, 157.33
+    tg = FakeTg()
+    a = App(c.h, c, tg)
+    a.handle(Incoming("/short BTC sl 1.5%"))
+    text = tg.sent[-1][0]
+    assert "SL <b>159.69</b> (1.50%)" in text and "tự tính" not in text and "Không đủ ký quỹ" not in text
+    plan = c.make_plan(parse_order("/short BTC sl 1.5%"))
+    assert plan.risk_usdt <= 0.30 and plan.risk_pct == pytest.approx(0.015, abs=0.0005)
+    assert 18 < plan.notional < 20 and plan.legs == (0.0, plan.qty, 0.0) and plan.tp2 == pytest.approx(157.33 - 2 * (159.69 - 157.33))
+    c.exchange.prices[BTC] = 157.6  # giá đổi (dưới 0.25R) trước khi bấm xác nhận: SL tính lại để vẫn cách 1.5%
+    tg.press(a)
+    st = c.tracked[BTC]
+    assert st["sl"] == pytest.approx(157.6 * 1.015, abs=0.01) and c.exchange.of("SL")[0][1] == pytest.approx(abs(c.exchange.qty()))
+    assert len(c.exchange.of("TP")) == 1
+
+
+def test_real_account_defaults():
+    h = HybridConfig.from_env(require_credentials=False)
+    assert (h.risk_pct, h.max_risk_pct, h.split_tp) == (0.015, 0.015, False)

@@ -50,7 +50,7 @@ def test_targets_then_trailing_stop_like_the_bot(h, side, s):
 def test_after_first_target_stop_keeps_half_the_risk_then_breakeven(h):
     f = h.fee_rate
     half = simulate("LONG", 100.0, 98.0, bars([102, 100, (99.5, 98.5)]), bars([100] * 20, T0 - 20 * BAR_MS, BAR_MS), h)
-    assert half.why == "SL sau TP1"
+    assert half.why == "SL sau 1R"
     assert half.r == pytest.approx((2 / 3 - f * 102 / 3 - 2 / 3 * (1 + f * 99) - f * 100) / loss_per_unit(100, 98, f))
     be = breakeven_price(100, "LONG", f)
     even = simulate("LONG", 100.0, 98.0, bars([102, 103, (be + 0.5, be - 0.5)]), bars([100] * 20, T0 - 20 * BAR_MS, BAR_MS), h)
@@ -154,3 +154,14 @@ def test_journal_command_runs_in_background_and_sends_parts(app, monkeypatch):
     app._journal_thread.join(5)
     assert seen["days"] == 7
     assert any("📒 Nhật ký" in row for row in app.keyboard())
+
+
+def test_one_target_mode_exits_everything_at_two_r(h):
+    from dataclasses import replace
+
+    one, f = replace(h, split_tp=False), h.fee_rate
+    flat = bars([100] * 20, T0 - 20 * BAR_MS, BAR_MS)
+    win = simulate("LONG", 100.0, 98.0, bars([102, 103, 104, 110]), flat, one)
+    assert win.why == "TP" and win.r == pytest.approx((4 - f * 104 - f * 100) / loss_per_unit(100, 98, f))
+    cut = simulate("LONG", 100.0, 98.0, bars([102, (99.5, 98.5)]), flat, one)
+    assert cut.why == "SL sau 1R" and cut.r == pytest.approx((-1 - f * 99 - f * 100) / loss_per_unit(100, 98, f))

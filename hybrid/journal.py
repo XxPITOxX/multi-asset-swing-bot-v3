@@ -2,7 +2,8 @@
 Nhật ký: chấm điểm hành vi từ lệnh thật, và "tài khoản bóng" (shadow) vào mọi cảnh báo theo luật cố định.
 
 Chỉ đọc hai file log của bot và nến công khai của Binance, không đụng tới lệnh, nên chạy cùng lúc với bot vẫn an toàn.
-Lời/lỗ giả lập quản lý lệnh đúng như bot (TP1 1/3, TP2 1/3, SL còn 0.5R rồi hòa vốn, phần cuối SL đuổi) trên nến 1 phút.
+Lời/lỗ giả lập quản lý lệnh đúng như bot trên nến 1 phút: một TP cho cả lệnh (hoặc TP1 1/3, TP2 1/3, phần cuối SL đuổi
+khi bật HYBRID_SPLIT_TP), giá tới 1R thì SL còn 0.5R, tới 1.5R thì hòa vốn.
 Nến nào chạm cả SL lẫn TP thì tính SL, nên giả lập hơi bi quan. Không tính funding.
 
 Chạy tay trên VPS: `python -m hybrid.journal 7` (số ngày nhìn lại).
@@ -110,14 +111,17 @@ def simulate(side: str, entry: float, sl: float, m1: np.ndarray, m15: np.ndarray
     if not len(m1) or (entry - sl) * side_sign(side) <= 0:
         return None
     s, dist, fee = side_sign(side), abs(entry - sl), h.fee_rate
-    tp = [entry + s * h.tp1_r * dist, entry + s * h.tp2_r * dist]
+    if h.split_tp:
+        tp, part = [entry + s * h.tp1_r * dist, entry + s * h.tp2_r * dist], 1 / 3
+    else:
+        tp, part = [entry + s * h.tp2_r * dist], 1.0
     stop, left, pnl, taken, best = sl, 1.0, -fee * entry, 0, 0.0
     why, end, last, t = "", m1[0, 0] + SIM_HOURS * 3_600_000, float(m1[0, 1]), m1[0, 0]
     for t, o, hi, lo, c in m1[:, :5]:
         if t >= end:
             why = "hết giờ"
             break
-        if taken == 2:  # hết TP: SL đuổi theo đáy/đỉnh các nến 15m đã đóng
+        if h.split_tp and taken == len(tp):  # hết TP: phần còn lại SL đuổi theo đáy/đỉnh các nến 15m đã đóng
             done = m15[m15[:, 0] + BAR_MS <= t][-h.trail_bars :]
             if len(done):
                 x = done[:, 3].min() if s > 0 else done[:, 2].max()
@@ -125,15 +129,18 @@ def simulate(side: str, entry: float, sl: float, m1: np.ndarray, m15: np.ndarray
                     stop, why = x, "SL đuổi"
         if s * ((lo if s > 0 else hi) - stop) <= 0:
             last = o if s * (o - stop) < 0 else stop  # mở cửa đã nhảy qua SL thì khớp ở giá mở
-            why = why or ("SL" if stop == sl else "SL sau TP1")
+            why = why or ("SL" if stop == sl else "SL sau 1R")
             break
         fav, last = (hi if s > 0 else lo), c
         best = max(best, s * (fav - entry) / dist)
-        while taken < 2 and s * (fav - tp[taken]) >= 0:
-            pnl += (s * (tp[taken] - entry) - fee * tp[taken]) / 3
-            left -= 1 / 3
+        while taken < len(tp) and s * (fav - tp[taken]) >= 0:
+            pnl += (s * (tp[taken] - entry) - fee * tp[taken]) * part
+            left -= part
             taken += 1
-        if taken:
+        if left <= 1e-9:
+            why = "TP"
+            break
+        if best >= h.tp1_r:  # như bot: sau TP1, hoặc khi giá chạm 1R nếu không có TP1
             target = entry - s * h.tp1_stop_r * dist
             if best >= h.breakeven_r:
                 target = breakeven_price(entry, side, fee)
